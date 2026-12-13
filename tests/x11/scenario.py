@@ -36,17 +36,12 @@ def xrandr(*args, check=True):
 
 
 def ensure_mode(output, width, height):
+    """The modes exist on the server (xorg-dummy.conf); a freshly 'plugged in' output lists none yet."""
     name = f"{width}x{height}"
-    listing = xrandr("-q")
-    block = re.search(rf"^{output} .*?(?=^\S|\Z)", listing, re.S | re.M)
-    if block and re.search(rf"^\s+{name}[\s_]", block.group(0), re.M):
-        return name
-    modeline = subprocess.run(["cvt", str(width), str(height), "60"], capture_output=True, text=True).stdout
-    parts = next(line for line in modeline.splitlines() if line.startswith("Modeline")).split()[1:]
-    mode = parts[0].strip('"')
-    xrandr("--newmode", mode, *parts[1:], check=False)  # Already there from an earlier run: fine.
-    xrandr("--addmode", output, mode)
-    return mode
+    block = re.search(rf"^{output} .*?(?=^\S|\Z)", xrandr("-q"), re.S | re.M)
+    if not (block and re.search(rf"^\s+{name}\s", block.group(0), re.M)):
+        xrandr("--addmode", output, name)
+    return name
 
 
 def plug(output, width, height, *placement):
