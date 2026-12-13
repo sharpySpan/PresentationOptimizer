@@ -9,3 +9,4 @@ dist/
 .showrunner/
 ci-output.log
 selftest-report.txt
+hang-trace.txt

@@ -1,5 +1,4 @@
 """Drives a real show (windowed test mode) through every kind of item with simulated keys."""
-import faulthandler
 import os
 import shutil
 
@@ -45,7 +44,6 @@ def wait_for(condition, ms=20000):
 
 
 def test_full_show(app, tmp_path, media, monkeypatch):  # noqa: F811
-    faulthandler.dump_traceback_later(240, exit=True)  # A media deadlock must fail CI, not hang it.
     folder = tmp_path / "talks"
     folder.mkdir()
     _pdf(folder / "01_Jan.pdf", 3, "Jan")
@@ -112,4 +110,3 @@ def test_full_show(app, tmp_path, media, monkeypatch):  # noqa: F811
     show.stop()
     assert window.controller is None and window.isVisible()
     window.close()
-    faulthandler.cancel_dump_traceback_later()
