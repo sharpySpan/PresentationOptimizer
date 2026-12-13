@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QKey
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
-    QStyle, QTextBrowser, QVBoxLayout, QWidget,
+    QFrame, QScrollArea, QStyle, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from . import libreoffice, screens, system
@@ -137,6 +137,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Showrunner")
         self.resize(1240, 800)
+        screen = QGuiApplication.primaryScreen().availableGeometry()  # A 1366×768 laptop: fit, don't hang off the screen.
+        if screen.width() < 1240 + 40 or screen.height() < 800 + 60:
+            self.resize(min(1240, screen.width() - 40), min(800, screen.height() - 60))
         self.settings = QSettings()
         self.folder: Path | None = None
         self.items: list[Presentation] = []
@@ -337,11 +340,20 @@ class MainWindow(QMainWindow):
         self.start_selected = QPushButton("Start from selected")
         self.start_selected.clicked.connect(lambda: self.start_show(True))
 
+        # The settings scroll on a small laptop screen; the start buttons always stay in view.
+        boxes = QWidget()
+        boxes_layout = QVBoxLayout(boxes)
+        boxes_layout.setContentsMargins(0, 0, 0, 0)
+        for box in (detail, sound, show_box):
+            boxes_layout.addWidget(box)
+        boxes_layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidget(boxes)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         right = QVBoxLayout()
-        right.addWidget(detail)
-        right.addWidget(sound)
-        right.addWidget(show_box)
-        right.addStretch(1)
+        right.addWidget(scroll, 1)
         right.addWidget(self.start_selected)
         right.addWidget(self.start_button)
 
@@ -443,29 +455,37 @@ class MainWindow(QMainWindow):
             if index < 0:
                 index = found.index(default)
             combo.setCurrentIndex(index)
-        if len(found) > 1 and self.beamer_combo.currentIndex() == self.console_combo.currentIndex():
+        if len(found) > 1 and screens.same_place(self._screen(self.beamer_combo), self._screen(self.console_combo)):
             # e.g. saved on a laptop alone, now a beamer is plugged in: use the sensible pair.
             self.beamer_combo.setCurrentIndex(found.index(beamer_default))
             self.console_combo.setCurrentIndex(found.index(console_default))
         self._update_screen_hint()
 
     def _update_screen_hint(self):
-        count = len(QGuiApplication.screens())
-        if count == 1:
+        count = screens.distinct_count()
+        copies = screens.mirrored()
+        if copies:
+            self.screen_hint.setText(f"{' and '.join(copies)} shows the same picture as this computer "
+                                     "(mirroring), so it can't show the slides on its own:")
+        elif count == 1:
             self.screen_hint.setText("Only one screen found. Beamer showing the same picture as this "
                                      "computer? Then it's mirroring:")
-        elif self.beamer_combo.currentIndex() == self.console_combo.currentIndex():
+        elif screens.same_place(self._screen(self.beamer_combo), self._screen(self.console_combo)):
             self.screen_hint.setText("Beamer and console are the same screen: pick two different ones.")
         else:
             self.screen_hint.setText("")
         self.screen_hint.setVisible(bool(self.screen_hint.text()))
-        self.extend_button.setVisible(count == 1)
+        self.extend_button.setVisible(count == 1 or bool(copies))
 
     def _on_screen_chosen(self, changed: QComboBox):
         """Picking the console's screen for the beamer (or the other way round) swaps them."""
         other = self.console_combo if changed is self.beamer_combo else self.beamer_combo
-        if changed.count() > 1 and changed.currentIndex() == other.currentIndex():
-            other.setCurrentIndex(next(i for i in range(other.count()) if i != changed.currentIndex()))
+        chosen = self._screen(changed)
+        if screens.same_place(chosen, self._screen(other)):
+            elsewhere = [i for i in range(other.count())
+                         if not screens.same_place(chosen, self._screen_at(other, i))]
+            if elsewhere:
+                other.setCurrentIndex(elsewhere[0])
         self._save_settings()
         self._update_screen_hint()
 
@@ -822,14 +842,18 @@ class MainWindow(QMainWindow):
     # --- show ------------------------------------------------------------------
 
     def _screen(self, combo: QComboBox):
-        return next((s for s in QGuiApplication.screens() if screens.screen_id(s) == combo.currentData()),
+        return self._screen_at(combo, combo.currentIndex())
+
+    def _screen_at(self, combo: QComboBox, index: int):
+        return next((s for s in QGuiApplication.screens() if screens.screen_id(s) == combo.itemData(index)),
                     QGuiApplication.primaryScreen())
 
     def start_show(self, from_selected: bool):
         playlist = [p for p in self.items if p.enabled]
         if not playlist or self.controller is not None:
             return
-        if len(QGuiApplication.screens()) == 1 and not self.windowed.isChecked():
+        self._fill_screens()  # The screens may have changed since the lists were filled.
+        if screens.distinct_count() == 1 and not self.windowed.isChecked():
             choice = QMessageBox.question(
                 self, "Only one screen",
                 "Only one screen is found, so the slides will fill this screen and there's no console "

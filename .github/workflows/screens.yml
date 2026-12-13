@@ -1,0 +1,49 @@
+name: Screens on a real X server
+
+# Beamer plugged in, unplugged, mirrored, extended, resized and moved while a show runs - on a
+# real Xorg server (dummy driver, virtual outputs), with and without a window manager.
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  x11:
+    strategy:
+      fail-fast: false
+      matrix:
+        wm: [none, openbox, xfwm4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Xorg (dummy driver), xrandr and Qt's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-dummy \
+            x11-xserver-utils x11-utils xserver-xorg-input-libinput openbox xfwm4 \
+            libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-xfixes0 libpulse0 fonts-dejavu-core
+          pip install -r requirements.txt pytest
+      - name: Start Xorg with virtual outputs
+        run: |
+          sudo Xorg :99 -noreset -nolisten tcp -config "$PWD/tests/x11/xorg-dummy.conf" -logfile /tmp/xorg.log &
+          for i in $(seq 1 50); do DISPLAY=:99 xrandr -q >/dev/null 2>&1 && break; sleep 0.2; done
+          DISPLAY=:99 xrandr -q
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+      - name: Start the window manager (${{ matrix.wm }})
+        if: matrix.wm != 'none'
+        run: |
+          ${{ matrix.wm }} >/tmp/wm.log 2>&1 &
+          sleep 2
+      - name: Test
+        env:
+          SHOWRUNNER_X11: "1"
+          SHOWRUNNER_WM: ${{ matrix.wm }}
+        run: python -m pytest -s -v tests/test_x11_screens.py
+      - name: Xorg log
+        if: failure()
+        run: tail -100 /tmp/xorg.log; cat /tmp/wm.log || true

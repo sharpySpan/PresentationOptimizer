@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QGuiApplication, QImage, QMovie, QPainter, QPixmap, QScreen, QTransform,
 )
 from PySide6.QtWidgets import (
+    QSizePolicy,
     QApplication, QComboBox, QFrame, QGraphicsScene, QGraphicsView, QGridLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QPushButton, QSlider, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
@@ -240,6 +241,13 @@ class StageView(QGraphicsView):
         if self.on_resize:
             self.on_resize()
 
+    def event(self, event):
+        handled = super().event(event)
+        # Moved to a screen with other scaling (a 4K TV at 200%): render the slide sharp again.
+        if event.type() == QEvent.DevicePixelRatioChange and self.on_resize:
+            self.on_resize()
+        return handled
+
     def _layout(self):
         self.scene().setSceneRect(0, 0, self.viewport().width(), self.viewport().height())
         r = self.slide_rect()
@@ -303,6 +311,11 @@ class AudienceWindow(QWidget):
     def closeEvent(self, event):
         self.controller.stop()
         super().closeEvent(event)
+
+
+def _about_equal(a, b, slack: int = 2) -> bool:
+    """Window vs screen rectangle, allowing for rounding at 125%/150% display scaling."""
+    return all(abs(x - y) <= slack for x, y in zip(a.getRect(), b.getRect()))
 
 
 # --- console (monitor) -------------------------------------------------------------
@@ -468,6 +481,15 @@ class ConsoleWindow(QWidget):
         root.addLayout(body, 1)
         root.addWidget(hint)
         self._notes_font(0)
+        # Long file names and hints wrap, so the console never gets wider than a small laptop
+        # screen (and spills onto the beamer).
+        for label in self.findChildren(QLabel):
+            if label not in (self.timer_label, self.clock_label, self.volume_label):
+                label.setWordWrap(True)
+        for label in (self.now_label, self.position_label, hint):
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.device.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.device.setMinimumContentsLength(12)
 
     def _notes_font(self, delta: int):
         self.notes_size = max(12, min(48, self.notes_size + delta))
@@ -588,7 +610,9 @@ class ShowController(QObject):
 
         self.audience = AudienceWindow(self)
         self.audience.stage.on_resize = self._refresh_audience_slide
-        same_screen = settings.audience_screen is settings.console_screen
+        audience, console = settings.audience_screen, settings.console_screen
+        same_screen = (audience is console or audience is None or console is None
+                       or audience.geometry() == console.geometry())  # a mirrored pair counts as one
         self.console = ConsoleWindow(self, bus) if (settings.windowed or not same_screen) else None
         self.bus.changed.connect(self._sound_feedback)
 
@@ -597,6 +621,12 @@ class ShowController(QObject):
         self.countdown = 0
         self.countdown_timer = QTimer(self, interval=1000)
         self.countdown_timer.timeout.connect(self._countdown_tick)
+        # The beamer the teacher picked, by name: after a cable wobble it comes back as a new QScreen.
+        # Started on one screen (still mirrored)? Then the screen that appears next is the beamer.
+        self.beamer_name = settings.audience_screen.name() if not same_screen and settings.audience_screen else ""
+        self.screens_timer = QTimer(self, singleShot=True, interval=800)
+        self.screens_timer.timeout.connect(self._replace_windows)
+        self.watched_screens: list[QScreen] = []
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -607,52 +637,95 @@ class ShowController(QObject):
             self._place(self.console, self.settings.console_screen, fullscreen=False)
         app = QApplication.instance()
         app.installEventFilter(self)
-        app.screenAdded.connect(self._screens_changed)
+        app.screenAdded.connect(self._screen_added)
         app.screenRemoved.connect(self._screens_changed)
+        app.primaryScreenChanged.connect(self._screens_changed)
+        for screen in app.screens():
+            self._screen_added(screen, rearrange=False)
         self.awake = system.KeepAwake()
         self.ticker.start()
         self.show_up_next()
 
-    def _place(self, window: QWidget, screen: QScreen | None, fullscreen: bool):
-        if screen is not None:
-            window.setScreen(screen)
-            geo = screen.availableGeometry() if not fullscreen else screen.geometry()
-        else:
-            geo = QApplication.primaryScreen().availableGeometry()
+    def _place(self, window: QWidget, screen: QScreen | None, fullscreen: bool, attempt: int = 0):
+        if screen not in QGuiApplication.screens():
+            screen = QGuiApplication.primaryScreen()
+        if window.isFullScreen() or window.isMaximized():
+            window.showNormal()  # Leave the old screen first, or the OS keeps it there.
+        window.setScreen(screen)
         if fullscreen:
-            window.setGeometry(geo)
-            window.show()
+            window.setGeometry(screen.geometry())
+            if system.IS_MAC:
+                window.show()  # Kiosk mode hides the Dock/menu bar; real full screen would open a new Space.
+            else:
+                window.showFullScreen()  # Taskbars and panels step aside for a real full-screen window.
         elif window is self.audience:
-            window.resize(960, 540)
+            geo = screen.availableGeometry()
+            window.resize(min(960, geo.width() - 80), min(540, geo.height() - 80))
             window.move(geo.x() + 40, geo.y() + 40)
             window.show()
         else:
-            window.setGeometry(geo)
+            window.setGeometry(screen.availableGeometry())
             window.showMaximized()
         window.raise_()
         window.activateWindow()
+        window.placed = (screen, fullscreen)
+        if attempt < 3:  # Moving between screens with different scaling can need a second go.
+            QTimer.singleShot(400, lambda: self._check_place(window, attempt + 1))
+
+    def _check_place(self, window: QWidget, attempt: int):
+        if self.mode is Mode.IDLE or window not in (self.audience, self.console):
+            return
+        screen, fullscreen = window.placed
+        if screen not in QGuiApplication.screens():
+            return  # The screens changed again; _replace_windows deals with it.
+        # Not window.screen(): in PySide that ties the screen's Python object to the window's life.
+        wrong_screen = not screen.geometry().contains(window.geometry().center())
+        wrong_size = fullscreen and not _about_equal(window.geometry(), screen.geometry())
+        if wrong_screen or wrong_size:
+            self._place(window, screen, fullscreen, attempt)
+
+    def _screen_added(self, screen: QScreen, rearrange: bool = True):
+        # Switching duplicate -> extend, or a new resolution, changes a screen without adding one.
+        screen.geometryChanged.connect(self._screens_changed)
+        self.watched_screens.append(screen)
+        if rearrange and not self.beamer_name:
+            self.beamer_name = screen.name()
+        if rearrange:
+            self._screens_changed()
 
     def _screens_changed(self, *_):
-        QTimer.singleShot(800, self._replace_windows)  # Let the OS finish rearranging first.
+        self.screens_timer.start()  # Let the OS finish rearranging first.
 
     def _replace_windows(self):
-        """Beamer cable unplugged or plugged in mid-show: keep the console usable, slides on the beamer."""
+        """Beamer plugged in, unplugged, extended or changed resolution mid-show: console on the
+        laptop, slides full screen on the other screen, and never a full-screen slide over the console."""
         if self.mode is Mode.IDLE or self.settings.windowed:
             return
         screens = QGuiApplication.screens()
         console_screen = self.settings.console_screen
         if console_screen not in screens:
-            console_screen = self.settings.console_screen = QGuiApplication.primaryScreen()
-        others = [s for s in screens if s is not console_screen]
+            from .screens import is_builtin
+
+            console_screen = next((s for s in screens if is_builtin(s)), QGuiApplication.primaryScreen())
+            self.settings.console_screen = console_screen
+        others = [s for s in screens if s.geometry() != console_screen.geometry()]  # not a mirror of it
         if others:
-            target = self.settings.audience_screen if self.settings.audience_screen in others else others[0]
+            target = (self.settings.audience_screen if self.settings.audience_screen in others
+                      else next((s for s in others if s.name() == self.beamer_name), others[0]))
             self.settings.audience_screen = target
+            if self.console is None:  # Started on one screen, now there are two: add the console.
+                self.console = ConsoleWindow(self, self.bus)
+                self.console.black_b.setChecked(self.audience.stack.currentWidget() is self.audience.black)
             self._place(self.audience, target, fullscreen=True)
         elif self.console is not None:
             # Only the laptop is left: don't cover the console with a full-screen slide.
             self._place(self.audience, console_screen, fullscreen=False)
+        else:
+            self._place(self.audience, console_screen, fullscreen=True)
         if self.console is not None:
             self._place(self.console, console_screen, fullscreen=False)
+            self._update_console()
+            self._tick()
         self._refresh_audience_slide()
 
     def stop(self):
@@ -661,8 +734,16 @@ class ShowController(QObject):
         self.mode = Mode.IDLE
         app = QApplication.instance()
         app.removeEventFilter(self)
-        app.screenAdded.disconnect(self._screens_changed)
+        app.screenAdded.disconnect(self._screen_added)
         app.screenRemoved.disconnect(self._screens_changed)
+        app.primaryScreenChanged.disconnect(self._screens_changed)
+        for screen in self.watched_screens:
+            try:
+                screen.geometryChanged.disconnect(self._screens_changed)
+            except (RuntimeError, TypeError):
+                pass  # That screen is gone already.
+        self.watched_screens.clear()
+        self.screens_timer.stop()
         self.wait_timer.stop()
         self.ticker.stop()
         self.countdown_timer.stop()
