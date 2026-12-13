@@ -16,6 +16,19 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 
 **Nothing to set up.** Install, open, and put the presentations in *Documents → Showrunner Presentations* (or drag them onto the list). If the computer has no PowerPoint or Keynote, Showrunner downloads the free LibreOffice converter by itself the first time it starts (~350 MB, one time only, no admin rights needed).
 
+## New in 1.2.2
+**Screens - beamer and laptop**
+- Mirroring is recognised for what it is: "EPSON PJ shows the same picture as this computer", with the
+  one-click switch to *Extend* (Windows asks the display system directly; works on Linux too)
+- The laptop's own screen is found by asking Windows/macOS, not by guessing from its name (fixes e.g.
+  a Dutch Mac), and the list shows how each screen is connected and its real resolution: "EPSON PJ (1920×1080, HDMI)"
+- During a show, by themselves: beamer switched from mirror to extend (the console appears), cable pulled
+  and plugged back in, resolution or arrangement changed, beamer made the main screen - the slides go back
+  to the beamer you picked and never cover the console
+- Sharp slides on a 4K TV / 200% scaling, also when moved between screens
+- The console and the set-up window fit small (1366×768) laptop screens: long file names wrap, the
+  settings scroll and the Start button always stays in view
+
 ## New in 1.2.1
 - Choosing the beamer: screens get clear names (laptop screen / extra screen), *Identify screens* shows a big
   number on each one, *Swap* flips beamer and console, and picking the same screen twice is no longer possible
