@@ -27,7 +27,7 @@ from PySide6.QtCore import QObject, Signal
 from . import convert, loudness, pptx_info, system
 from .library import DECK_KINDS, Kind, Presentation, fresh_paired_pdf, paired_pdf, resolve_web_url
 
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 CACHE_DIRNAME = ".showrunner"
 SOURCE = "@source"  # Placeholder for "the original file", so caches survive moving the folder.
 
@@ -39,12 +39,27 @@ class Clip:
     rect: list[float] | None = None             # x, y, w, h as slide fractions (video, gif)
     autoplay: bool = False
     volume: float = 1.0                         # PowerPoint's own volume for this clip (0 = muted)
+    # PowerPoint's playback options (see pptx_info.MediaRef):
+    start: str = ""                             # "auto" / "next" / "click"; "" = from autoplay
+    delay: float = 0.0
+    loop: bool = False
+    across: int = 1
+    hide_when_stopped: bool = False
+    fullscreen: bool = False
+    trim: list[float] | None = None             # seconds cut off [the start, the end]
+    fade: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    order: int = 1_000_000
+
+    @property
+    def starts(self) -> str:
+        return self.start or ("auto" if self.autoplay else "next")
 
 
 @dataclass
 class Slide:
     notes: str = ""
     clips: list[Clip] = field(default_factory=list)
+    advance_after: float | None = None          # seconds: the slide moves on by itself (Transitions > After)
 
 
 @dataclass
@@ -120,7 +135,8 @@ def load_cached(item: Presentation, fallback_root: Path) -> Prepared | None:
         return None
     if data.pop("version", None) != CACHE_VERSION:
         return None
-    slides = [Slide(s["notes"], [Clip(**c) for c in s["clips"]]) for s in data.pop("slides", [])]
+    slides = [Slide(s["notes"], [Clip(**c) for c in s["clips"]], s.get("advance_after"))
+              for s in data.pop("slides", [])]
     prepared = Prepared(**data, slides=slides)
     prepared.dir = str(folder)
     return prepared
@@ -238,6 +254,7 @@ def _prepare_pdf(item: Presentation, result: Prepared, pdf_path: Path, deck_path
         for index, info in enumerate(deck.slides[:pages]):
             slide = result.slides[index]
             slide.notes = info.notes
+            slide.advance_after = getattr(info, "advance_after", None)
             for media in info.media:
                 clip_no += 1
                 try:
@@ -255,7 +272,7 @@ def _prepare_media(zf, media, item: Presentation, result: Prepared, folder: Path
         gif = folder / f"gif{n}.gif"
         gif.write_bytes(zf.read(media.part))
         if is_animated(gif):
-            return Clip(gif.name, "gif", rect, True)
+            return Clip(gif.name, "gif", rect, True, start="auto")
         gif.unlink()  # A still GIF already looks right in the PDF.
         return None
     volume = getattr(media, "volume", 1.0)
@@ -272,7 +289,13 @@ def _prepare_media(zf, media, item: Presentation, result: Prepared, folder: Path
     except loudness.MediaError as exc:
         result.warnings.append(f"A {media.kind} could not be levelled ({exc}); it plays as-is.")
         out = source
-    return Clip(out.name if out.parent == folder else str(out), media.kind, rect, media.autoplay, volume)
+    return Clip(out.name if out.parent == folder else str(out), media.kind, rect, media.autoplay, volume,
+                start=getattr(media, "start", ""), delay=getattr(media, "delay", 0.0),
+                loop=getattr(media, "loop", False), across=getattr(media, "across", 1),
+                hide_when_stopped=getattr(media, "hide_when_stopped", False),
+                fullscreen=getattr(media, "fullscreen", False),
+                trim=list(media.trim) if getattr(media, "trim", None) else None,
+                fade=list(getattr(media, "fade", (0.0, 0.0))), order=getattr(media, "order", 1_000_000))
 
 
 def _media_source(zf, media, source_folder: Path, folder: Path, n: int, result: Prepared) -> Path | None:
@@ -280,6 +303,10 @@ def _media_source(zf, media, source_folder: Path, folder: Path, n: int, result: 
         target = folder / f"raw{n}{Path(media.part).suffix}"
         target.write_bytes(zf.read(media.part))
         return target
+    if media.external.lower().startswith(("http://", "https://")):
+        result.warnings.append(f"An online {media.kind} ({media.external}) can't be played in the show: "
+                               "download it and insert the file into the presentation instead.")
+        return None
     # Only linked: use it if the student put that file in the folder too.
     candidate = source_folder / media.external
     if candidate.exists():

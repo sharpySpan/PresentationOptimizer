@@ -16,6 +16,15 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 
 **Nothing to set up.** Install, open, and put the presentations in *Documents → Showrunner Presentations* (or drag them onto the list). If the computer has no PowerPoint or Keynote, Showrunner downloads the free LibreOffice converter by itself the first time it starts (~350 MB, one time only, no admin rights needed).
 
+## New in 1.3.0
+**Videos and sound play the way the presentation was set up in PowerPoint**
+- Volume and mute per video: muted videos (Canva exports mute most of them) stay silent instead of being levelled up to full loudness.
+- Start: *Automatically* (with its delay), *On Click* (in the animation order, with → or the clicker) and *When Clicked On* (click the video on the beamer; videos with sound also start with →).
+- Loop until Stopped, Play Across Slides (background music), Hide While Not Playing, Play Full Screen, Trim, Fade In / Fade Out.
+- Slides set to advance by themselves (Transitions → After, recorded narrations) do so; the last slide waits for the presenter.
+- The console marks muted 🔇, looping 🔁 and still-playing-from-an-earlier-slide ↪ clips.
+- Online videos (YouTube) get a clear warning while preparing: download the video and insert the file instead.
+
 ## New in 1.2.2
 **Screens - beamer and laptop**
 - Mirroring is recognised for what it is: "EPSON PJ shows the same picture as this computer", with the

@@ -53,8 +53,15 @@ class AudioBus(QObject):
         output.setDevice(self.device)
         clip_volume = output.property("clip_volume")
         clip_volume = 1.0 if clip_volume is None else float(clip_volume)
-        output.setVolume(self.gain / MAX_GAIN * clip_volume)
+        fade = output.property("fade")
+        fade = 1.0 if fade is None else float(fade)
+        output.setVolume(self.gain / MAX_GAIN * clip_volume * fade)
         output.setMuted(self.muted or clip_volume <= 0)
+
+    def set_fade(self, output: QAudioOutput, factor: float):
+        """A clip fading in/out (PowerPoint's Fade In / Fade Out), on top of every other level."""
+        output.setProperty("fade", max(0.0, min(1.0, factor)))
+        self._apply(output)
 
     def _apply_all(self):
         for output in list(self._outputs):

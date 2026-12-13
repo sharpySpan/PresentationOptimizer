@@ -190,6 +190,11 @@ class StageView(QGraphicsView):
         self.videos: list[tuple[object, tuple[float, float, float, float]]] = []
         self.gifs: list[tuple[object, QMovie, tuple[float, float, float, float]]] = []
         self.on_resize = None
+        self.on_video_click = None  # callback(video_item) -> True when that click was used
+        self.full_video = None      # a video playing full screen (PowerPoint's Play Full Screen)
+        self.backdrop = self.scene().addRect(QRectF(), Qt.NoPen, QColor("black"))
+        self.backdrop.setZValue(5)
+        self.backdrop.hide()
 
     def slide_rect(self) -> QRectF:
         w, h = self.viewport().width(), self.viewport().height()
@@ -224,7 +229,29 @@ class StageView(QGraphicsView):
         movie.start()  # QMovie loops the way the GIF says (usually forever), like PowerPoint.
         return movie
 
+    def set_full_screen(self, item):
+        """item = None: back to the slide."""
+        if self.full_video is not None:
+            self.full_video.setZValue(0)
+        self.full_video = item
+        if item is not None:
+            item.setZValue(10)
+        self.backdrop.setVisible(item is not None)
+        self._layout()
+
+    def mousePressEvent(self, event):
+        # 'When Clicked On' videos start by clicking them; any other click means Next/Back.
+        if event.button() == Qt.LeftButton and self.on_video_click:
+            for item in [self.full_video] if self.full_video is not None else [i for i, _ in reversed(self.videos)]:
+                # A hidden video still has its poster frame in the slide picture, at the same place.
+                if item.sceneBoundingRect().contains(self.mapToScene(event.position().toPoint())):
+                    if self.on_video_click(item):
+                        event.accept()
+                        return
+        event.ignore()  # On to the window: Next / Back
+
     def clear_videos(self):
+        self.set_full_screen(None)
         for item, _ in self.videos:
             self.scene().removeItem(item)
             item.deleteLater()
@@ -255,7 +282,10 @@ class StageView(QGraphicsView):
         if not pixmap.isNull():
             self.pix_item.setPos(r.topLeft())
             self.pix_item.setScale(r.width() / max(1.0, pixmap.deviceIndependentSize().width()))
+        self.backdrop.setRect(QRectF(0, 0, self.viewport().width(), self.viewport().height()))
         for item, (x, y, w, h) in self.videos:
+            if item is self.full_video:
+                x, y, w, h = 0, 0, 1, 1
             item.setPos(r.x() + x * r.width(), r.y() + y * r.height())
             item.setSize(QSizeF(w * r.width(), h * r.height()))
         for item, _, (x, y, w, h) in self.gifs:
@@ -503,17 +533,33 @@ class ConsoleWindow(QWidget):
         self.mute.setChecked(self.bus.muted)
         self.mute.setText("MUTED  (Alt+S)" if self.bus.muted else "Mute  (Alt+S)")
 
-    def set_clips(self, clips: list, players: list):
+    def set_clips(self, players: list, page: int = 0):
         while self.clips_row.count():
             widget = self.clips_row.takeAt(0).widget()
             if widget:
                 widget.deleteLater()
-        self.clips_label.setText("Media on this slide:" if clips else "")
-        for n, (clip, player) in enumerate(zip(clips, players), 1):
-            icon = "🎬" if clip.kind == "video" else "🔊"
-            silent = getattr(clip, "volume", 1.0) <= 0
-            button = _button(f"{icon} {n} ▶/❚❚" + ("  🔇" if silent else ""),
-                             "Play / pause" + (" - muted in the presentation itself, plays without sound" if silent else ""))
+        self.clips_label.setText("Media on this slide:" if players else "")
+        for n, player in enumerate(players, 1):
+            clip = player.clip
+            icon = "🎬" if getattr(clip, "kind", "audio") == "video" else "🔊"
+            text, tips = f"{icon} {n} ▶/❚❚", ["Play / pause"]
+            if getattr(clip, "volume", 1.0) <= 0:
+                text += "  🔇"
+                tips.append("muted in the presentation itself, plays without sound")
+            start = clip.starts if clip is not None else "next"
+            if player.page != page:
+                text += "  ↪"
+                tips.append(f"still playing from slide {player.page + 1} (Play Across Slides)")
+            elif start == "auto":
+                tips.append("starts by itself" + (f" after {clip.delay:g} s" if clip.delay else ""))
+            elif start == "click" and getattr(clip, "volume", 1.0) <= 0:
+                tips.append("starts when clicked on (click it on the beamer, or use this button)")
+            else:
+                tips.append("starts with → / the clicker")
+            if getattr(clip, "loop", False):
+                text += "  🔁"
+                tips.append("loops until the slide changes")
+            button = _button(text, " - ".join(tips))
             button.clicked.connect(player.toggle)
             self.clips_row.addWidget(button)
         self.clips_row.addStretch(1)
@@ -526,14 +572,28 @@ class ConsoleWindow(QWidget):
 # --- media ----------------------------------------------------------------------
 
 class ClipPlayer(QObject):
+    """One audio/video clip, with PowerPoint's playback options: volume, trim, fade, loop."""
     ended = Signal()
 
-    def __init__(self, path: Path, bus: AudioBus, video_item=None, parent=None, volume: float = 1.0):
+    def __init__(self, path: Path, bus: AudioBus, video_item=None, parent=None, volume: float = 1.0,
+                 clip=None, page: int = 0):
         super().__init__(parent)
         from PySide6.QtMultimedia import QMediaPlayer
 
+        self.clip = clip
+        self.page = page                                   # the slide it belongs to
+        self.last_page = page + max(1, getattr(clip, "across", 1)) - 1  # Play Across Slides
+        self.bus = bus
+        self.video_item = video_item
+        self.loop = bool(getattr(clip, "loop", False))
+        trim = getattr(clip, "trim", None) or [0.0, 0.0]
+        self.start_ms = int((trim[0] or 0) * 1000)
+        self.cut_end_ms = int((trim[1] or 0) * 1000) if len(trim) > 1 else 0  # Trim: cut off the end
+        fade = getattr(clip, "fade", None) or [0.0, 0.0]
+        self.fade_in_ms, self.fade_out_ms = int(fade[0] * 1000), int(fade[1] * 1000)
         self.player = QMediaPlayer(self)
-        self.player.setAudioOutput(bus.create_output(self.player, volume))
+        self.output = bus.create_output(self.player, volume)
+        self.player.setAudioOutput(self.output)
         if video_item is not None:
             self.player.setVideoOutput(video_item)
         self.player.mediaStatusChanged.connect(self._status)
@@ -541,10 +601,15 @@ class ClipPlayer(QObject):
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.started = False
         self._ended = False
+        self._closed = False
+        if self.fade_in_ms:
+            self._set_fade(0.0)
 
     def play(self):
-        if self._ended:
-            self.player.setPosition(0)
+        if self._closed:
+            return  # A delayed start that fires after the slide was left.
+        if self._ended or self.player.position() < self.start_ms:
+            self.player.setPosition(self.start_ms)
             self._ended = False
         self.started = True
         self.player.play()
@@ -558,27 +623,69 @@ class ClipPlayer(QObject):
             self.play()
 
     def restart(self):
-        self.player.setPosition(0)
+        self.player.setPosition(self.start_ms)
         self._ended = False
         self.play()
 
+    def is_playing(self) -> bool:
+        from PySide6.QtMultimedia import QMediaPlayer
+
+        return self.player.playbackState() == QMediaPlayer.PlayingState
+
+    def _end_ms(self) -> int:
+        duration = self.player.duration()
+        if duration <= 0:
+            return 0
+        return duration - max(END_MARGIN_MS, self.cut_end_ms)
+
     def _position(self, position: int):
+        if self.start_ms and position < self.start_ms - 150 and self.started and not self._ended:
+            self.player.setPosition(self.start_ms)  # Trimmed start (asked before the file had loaded)
+            return
         # Pause just before the end: Qt 6.12's FFmpeg backend can lock up the whole app when a
         # stream plays into end-of-media. Losing the last fraction of a second is inaudible.
-        duration = self.player.duration()
-        if not self._ended and duration > 0 and position >= duration - END_MARGIN_MS:
+        end = self._end_ms()
+        if self.fade_in_ms or self.fade_out_ms:
+            factor = 1.0
+            if self.fade_in_ms:
+                factor = min(factor, max(0, position - self.start_ms) / self.fade_in_ms)
+            if self.fade_out_ms and end > 0:
+                factor = min(factor, max(0, end - position) / self.fade_out_ms)
+            self._set_fade(factor)
+        if not self._ended and end > 0 and position >= end:
+            if self.loop:
+                self.player.setPosition(self.start_ms)  # Loop until Stopped
+                return
             self._ended = True
             self.player.pause()
             self.ended.emit()
 
+    def _set_fade(self, factor: float):
+        self.bus.set_fade(self.output, factor)
+        if self.video_item is not None:
+            self.video_item.setOpacity(max(0.0, min(1.0, factor)))
+
     def _status(self, status):
         from PySide6.QtMultimedia import QMediaPlayer
 
+        if status == QMediaPlayer.LoadedMedia and self.start_ms and self.player.position() < self.start_ms:
+            self.player.setPosition(self.start_ms)  # Trim: ready at the right frame before it plays
         if status == QMediaPlayer.EndOfMedia and not self._ended:
+            if self.loop:
+                self.player.setPosition(self.start_ms)
+                self.player.play()
+                return
             self._ended = True
             self.ended.emit()
 
+    def detach_video(self):
+        """Leave the picture behind (the slide changed) but keep the sound going."""
+        if self.video_item is not None:
+            self.player.setVideoOutput(None)
+            self.video_item = None
+
     def close(self):
+        self._closed = True
         self.player.stop()
         self.player.setSource(QUrl())
         self.deleteLater()
@@ -607,11 +714,15 @@ class ShowController(QObject):
         self.source: SlideSource | None = None
         self.players: list[ClipPlayer] = []
         self.pending_clicks: list[ClipPlayer] = []
+        # Transitions > Advance Slide After (and recorded narrations): the slide moves on by itself.
+        self.advance_timer = QTimer(self, singleShot=True)
+        self.advance_timer.timeout.connect(self._advance_by_itself)
         self.talk_started = 0.0
         self.awake: system.KeepAwake | None = None
 
         self.audience = AudienceWindow(self)
         self.audience.stage.on_resize = self._refresh_audience_slide
+        self.audience.stage.on_video_click = self._video_clicked
         audience, console = settings.audience_screen, settings.console_screen
         same_screen = (audience is console or audience is None or console is None
                        or audience.geometry() == console.geometry())  # a mirrored pair counts as one
@@ -749,6 +860,7 @@ class ShowController(QObject):
         self.wait_timer.stop()
         self.ticker.stop()
         self.countdown_timer.stop()
+        self.advance_timer.stop()
         self._close_talk()
         system.set_kiosk(False)
         if self.awake:
@@ -871,14 +983,17 @@ class ShowController(QObject):
     # --- slides --------------------------------------------------------------
 
     def _enter_slide(self, page: int):
-        self._stop_clips()
+        # Play Across Slides: clips that already play and still cover this slide keep going.
+        keep = [p for p in self.players if p.started and p.page < page <= p.last_page]
+        self._stop_clips(keep)
         self.page = page
         prepared = self.source.prepared
         if prepared.kind == "image" and is_animated(prepared.path(prepared.image, self.source.item.path)):
             self.audience.stage.set_slide(None, self.source.aspect)  # The GIF itself, not its first frame.
             self.audience.stage.add_gif(prepared.path(prepared.image, self.source.item.path), (0, 0, 1, 1))
         self._refresh_audience_slide()
-        clips = prepared.slides[page].clips if page < len(prepared.slides) else []
+        slide = prepared.slides[page] if page < len(prepared.slides) else None
+        clips = slide.clips if slide else []
         for clip in clips:
             if clip.kind == "gif":
                 self.audience.stage.add_gif(prepared.path(clip.file, self.source.item.path),
@@ -886,13 +1001,56 @@ class ShowController(QObject):
                 continue
             video_item = self.audience.stage.add_video(tuple(clip.rect or (0, 0, 1, 1))) if clip.kind == "video" else None
             player = ClipPlayer(prepared.path(clip.file, self.source.item.path), self.bus, video_item, self,
-                                volume=clip.volume)
+                                volume=clip.volume, clip=clip, page=page)
+            player.player.playbackStateChanged.connect(lambda _s, p=player: self._clip_state(p))
             self.players.append(player)
-            if clip.autoplay:
-                player.play()
-            else:
+            self._clip_state(player)
+            start = clip.starts
+            if start == "auto":
+                if clip.delay > 0:
+                    QTimer.singleShot(int(clip.delay * 1000), player, player.play)
+                else:
+                    player.play()
+            elif start == "next" or clip.volume > 0:
+                # 'When Clicked On' with sound: the presenter holds a clicker, not a mouse on the beamer,
+                # so → plays it too. Silent ones (background loops) only start when clicked on.
                 self.pending_clicks.append(player)
+        self.pending_clicks.sort(key=lambda p: (p.clip.starts != "next", p.clip.order))
+        self.advance_timer.stop()
+        if slide is not None and slide.advance_after is not None:
+            self.advance_timer.start(int(max(0.0, slide.advance_after) * 1000))
         self._update_console()
+
+    def _clip_state(self, player: ClipPlayer):
+        """Hide While Not Playing / Play Full Screen follow the clip's playing state."""
+        if player.video_item is None or player.clip is None:
+            return
+        playing = player.is_playing()
+        if player.clip.hide_when_stopped or player.clip.fullscreen:
+            player.video_item.setVisible(playing or (player.started and not player._ended
+                                                     and not player.clip.fullscreen))
+        if player.clip.fullscreen:
+            stage = self.audience.stage
+            if playing:
+                stage.set_full_screen(player.video_item)
+            elif stage.full_video is player.video_item:
+                stage.set_full_screen(None)
+
+    def _video_clicked(self, video_item) -> bool:
+        player = next((p for p in self.players if p.video_item is video_item), None)
+        if player is None:
+            return False
+        if player in self.pending_clicks:
+            self.pending_clicks.remove(player)
+        player.toggle()
+        return True
+
+    def _advance_by_itself(self):
+        if self.mode is not Mode.TALK or self.source is None or self.source.prepared.kind != "slides":
+            return
+        if self.page < self.source.prepared.page_count - 1:
+            self._enter_slide(self.page + 1)
+        # The last slide stays up: ending the talk is the presenter's call.
 
     def _refresh_audience_slide(self):
         if self.source is None or self.source.prepared.kind == "video":
@@ -904,10 +1062,14 @@ class ShowController(QObject):
         pixmap = self.source.pixmap(self.page, int(rect.width()), int(rect.height()), stage.devicePixelRatioF())
         stage.set_slide(pixmap, self.source.aspect)
 
-    def _stop_clips(self):
+    def _stop_clips(self, keep=()):
+        self.advance_timer.stop()
         for player in self.players:
-            player.close()
-        self.players = []
+            if player in keep:
+                player.detach_video()  # Its sound carries on; the picture belongs to the old slide.
+            else:
+                player.close()
+        self.players = list(keep)
         self.pending_clicks = []
         self.audience.stage.clear_videos()
 
@@ -925,6 +1087,7 @@ class ShowController(QObject):
                 self.end_talk()
             elif self.pending_clicks:
                 self.pending_clicks.pop(0).play()  # Click-to-play media, like PowerPoint.
+                self.advance_timer.stop()  # A click took over from the automatic timing.
             elif self.page < self.source.prepared.page_count - 1:
                 self._enter_slide(self.page + 1)
             else:
@@ -1051,7 +1214,7 @@ class ShowController(QObject):
             c.current.set_pixmap(None, "That's a wrap")
             c.next_box.set_pixmap(None)
             c.notes.setPlainText("")
-            c.set_clips([], [])
+            c.set_clips([])
             return
 
         item = self.items[self.index]
@@ -1068,7 +1231,7 @@ class ShowController(QObject):
             notes = prepared.slides[0].notes if prepared and prepared.slides else ""
             warnings = "\n".join("⚠ " + w for w in prepared.warnings) if prepared else ""
             c.notes.setPlainText("\n\n".join(x for x in (notes, warnings) if x))
-            c.set_clips([], [])
+            c.set_clips([])
             return
 
         prepared = self.source.prepared
@@ -1086,7 +1249,9 @@ class ShowController(QObject):
                 c.next_box.set_pixmap(None, f"Then: {following.name}" if following else "Then: end of show")
             slide = prepared.slides[self.page]
             c.notes.setPlainText(slide.notes or "(no notes)")
-            c.set_clips([clip for clip in slide.clips if clip.kind != "gif"], self.players)
+            c.set_clips(self.players, self.page)
+            if slide.advance_after is not None and self.page + 1 < count:
+                c.next_caption.setText(f"Next slide (by itself after {slide.advance_after:g} s)")
         else:
             label = "Video playing" if prepared.kind == "video" else "Presenting in the browser"
             c.position_label.setText(f"Talk {self.index + 1} of {len(self.items)}  ·  {label}")
@@ -1094,7 +1259,7 @@ class ShowController(QObject):
             c.next_caption.setText("Next")
             c.next_box.set_pixmap(None, "→ ends this talk")
             c.notes.setPlainText("Space = pause / play, ← = restart" if prepared.kind == "video" else "")
-            c.set_clips([], [])
+            c.set_clips([])
 
     def _preview(self, item: Presentation | None, prepared: Prepared | None, page: int) -> QPixmap | None:
         if item is None or prepared is None or prepared.error or not prepared.thumb:
