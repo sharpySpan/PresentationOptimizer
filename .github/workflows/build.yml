@@ -28,7 +28,11 @@ jobs:
         run: pip install -r requirements.txt pytest python-pptx
       - name: Test
         shell: bash
-        run: QT_QPA_PLATFORM=offscreen bash packaging/ci_run.sh python -m pytest -q -rfE
+        run: QT_QPA_PLATFORM=offscreen bash packaging/ci_run.sh python -m pytest -q -rfE --junitxml=test-results.xml
+      - name: Report failing tests
+        if: failure()
+        shell: bash
+        run: python packaging/ci_annotate.py test-results.xml
       - name: Build
         run: PYTHON=python bash packaging/build_mac.sh
       - name: Self-test the built app
@@ -51,7 +55,11 @@ jobs:
         run: pip install -r requirements.txt pytest python-pptx
       - name: Test
         shell: bash
-        run: QT_QPA_PLATFORM=offscreen bash packaging/ci_run.sh python -m pytest -q -rfE
+        run: QT_QPA_PLATFORM=offscreen bash packaging/ci_run.sh python -m pytest -q -rfE --junitxml=test-results.xml
+      - name: Report failing tests
+        if: failure()
+        shell: bash
+        run: python packaging/ci_annotate.py test-results.xml
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
       - name: Build
@@ -88,7 +96,11 @@ jobs:
         run: pip install -r requirements.txt pytest python-pptx
       - name: Test
         shell: bash
-        run: QT_QPA_PLATFORM=offscreen bash packaging/ci_run.sh python -m pytest -q -rfE
+        run: QT_QPA_PLATFORM=offscreen bash packaging/ci_run.sh python -m pytest -q -rfE --junitxml=test-results.xml
+      - name: Report failing tests
+        if: failure()
+        shell: bash
+        run: python packaging/ci_annotate.py test-results.xml
       - name: Build
         run: PYTHON=python bash packaging/build_linux.sh
       - name: Self-test the built app
