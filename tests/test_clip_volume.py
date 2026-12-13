@@ -105,3 +105,48 @@ def test_clip_volume_on_top_of_the_master_level():
     bus.toggle_mute()
     bus.toggle_mute()  # Un-muting the show doesn't un-mute a clip muted in PowerPoint
     assert muted.isMuted() and not full.isMuted()
+
+
+def test_media_objects_are_free_from_python():
+    """Qt's media threads must be able to connect/disconnect without the GIL (see free_from_python).
+
+    The main thread blocks in C while holding the GIL (as when it waits for one of Qt's locks).
+    Meanwhile, in another thread, an object connected to an audio output is destroyed, which calls
+    the output's disconnectNotify. That must not need the GIL, or the show freezes."""
+    import ctypes
+    import sys
+    import time
+
+    from PySide6.QtCore import QCoreApplication, QGenericArgument, QMetaObject, QObject, Qt, QThread, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from showrunner.audio import AudioBus, free_from_python
+
+    app = QApplication.instance() or QApplication([])
+    hold_gil = (lambda ms: ctypes.PyDLL("kernel32").Sleep(ms)) if sys.platform == "win32" else \
+        (lambda ms: ctypes.PyDLL(None).usleep(ms * 1000))
+    bus, owner = AudioBus(), QObject()
+    waited = 0
+    for _ in range(5):
+        output = bus.create_output(owner)  # a fresh one: PySide's check has not run for it yet
+        thread = QThread()
+        thread.start()
+        timer = free_from_python(QTimer(singleShot=True, interval=0))
+        timer.start()
+        QCoreApplication.sendPostedEvents()
+        app.processEvents()  # fired once here, so firing again in the worker needs no Python
+        receiver = QObject.staticMetaObject.newInstance(QGenericArgument())  # plain C++, no Python wrapper
+        output.volumeChanged.connect(receiver.deleteLater)
+        timer.timeout.connect(receiver.deleteLater)
+        receiver.destroyed.connect(thread.quit, Qt.DirectConnection)
+        receiver.moveToThread(thread)
+        timer.moveToThread(thread)
+        timer.setInterval(100)
+        del receiver
+        time.sleep(0.05)
+        QMetaObject.invokeMethod(timer, "start", Qt.QueuedConnection)  # fires in the worker, 100 ms on
+        hold_gil(600)
+        waited += not thread.isFinished()
+        thread.wait(3000)
+        timer.deleteLater()
+    assert waited == 0, f"a media thread needed the GIL {waited} of 5 times"

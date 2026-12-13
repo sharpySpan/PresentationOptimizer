@@ -25,6 +25,23 @@ from PySide6.QtMultimedia import QAudioDevice, QAudioOutput, QMediaDevices, QMed
 MAX_GAIN = 2.0
 
 
+def _noop(*_args):
+    pass
+
+
+def free_from_python(obj: QObject) -> QObject:
+    """Let Qt's media threads connect to / disconnect from this object without needing the GIL.
+
+    Each connect/disconnect calls connectNotify/disconnectNotify, and on an object made from
+    Python, PySide first checks (with the GIL) whether Python overrides it. A media thread doing
+    that while holding Qt's connection lock, with the main thread holding the GIL and waiting for
+    that same lock (any widget update can), froze the show. PySide remembers 'not overridden'
+    after the first check, so do that check here, once, on the main thread."""
+    obj.objectNameChanged.connect(_noop)
+    obj.objectNameChanged.disconnect(_noop)
+    return obj
+
+
 def media_call(player: QMediaPlayer, method: str, arg=None):
     """Call a QMediaPlayer slot (play, pause, stop, setPosition, setSource) from Qt's event loop.
 
@@ -58,7 +75,7 @@ class AudioBus(QObject):
 
     def create_output(self, parent: QObject, volume: float = 1.0) -> QAudioOutput:
         """volume: the clip's own volume from PowerPoint (0 = muted), on top of the master level."""
-        output = QAudioOutput(self.device, parent)
+        output = free_from_python(QAudioOutput(self.device, parent))
         output.setProperty("clip_volume", max(0.0, min(1.0, volume)))
         self._apply(output)
         self._outputs.add(output)
@@ -133,7 +150,7 @@ class AudioBus(QObject):
     def play_test_tone(self):
         """Chime left then right, through the bus (so slider, mute and device all apply)."""
         if self._test_player is None:
-            self._test_player = QMediaPlayer(self)
+            self._test_player = free_from_python(QMediaPlayer(self))
             self._test_player.setAudioOutput(self.create_output(self._test_player))
             media_call(self._test_player, "setSource", QUrl.fromLocalFile(str(_test_tone())))
         media_call(self._test_player, "setPosition", 0)

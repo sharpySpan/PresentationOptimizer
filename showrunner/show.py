@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import system
-from .audio import AudioBus, media_call
+from .audio import AudioBus, free_from_python, media_call
 from .library import Presentation
 from .prepare import Prepared, is_animated, is_current, prepare
 
@@ -213,7 +213,7 @@ class StageView(QGraphicsView):
     def add_video(self, rect: tuple[float, float, float, float]):
         from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 
-        item = QGraphicsVideoItem()
+        item = free_from_python(QGraphicsVideoItem())
         self.scene().addItem(item)
         self.videos.append((item, rect))
         self._layout()
@@ -607,7 +607,7 @@ class ClipPlayer(QObject):
         self.cut_end_ms = int((trim[1] or 0) * 1000) if len(trim) > 1 else 0  # Trim: cut off the end
         fade = getattr(clip, "fade", None) or [0.0, 0.0]
         self.fade_in_ms, self.fade_out_ms = int(fade[0] * 1000), int(fade[1] * 1000)
-        self.player = QMediaPlayer(self)
+        self.player = free_from_python(QMediaPlayer(self))
         self.output = bus.create_output(self.player, volume)
         self.player.setAudioOutput(self.output)
         if video_item is not None:
