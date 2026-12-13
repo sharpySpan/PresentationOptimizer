@@ -309,3 +309,47 @@ def test_going_back_restarts_a_slides_own_clips(show):
     controller._enter_slide(1)
     fresh = controller.players[0]
     assert fresh is not music and fresh.started
+
+
+def test_video_playing_across_slides(app, tmp_path, media, monkeypatch):  # noqa: F811
+    """Its sound goes on over the next slide; the picture is kept hidden (never detached, see keep_video)."""
+    from showrunner.audio import AudioBus
+    from showrunner.show import ShowController, ShowSettings
+
+    folder = tmp_path / "talks"
+    folder.mkdir()
+    deck = folder / "Across.pptx"
+    s1 = tree(pic(4)) + timing(play_step(4, auto=True), media_node(4, slides=2))
+    write_deck(deck, [(s1, {"rId4": "../media/media4.mp4"}), (tree(), {}), (tree(), {})],
+               {"ppt/media/media4.mp4": media / "clip.mp4"})
+
+    def fake_convert(src, workdir):
+        doc = fitz.open()
+        for _ in range(3):
+            doc.new_page(width=960, height=540)
+        doc.save(workdir / "slides.pdf")
+        return workdir / "slides.pdf", src
+
+    monkeypatch.setattr(convert, "convert", fake_convert)
+    item = Presentation(deck, Kind.POWERPOINT)
+    prepared = prepare.prepare(item, tmp_path / "cache")
+    assert prepared.error is None, prepared.error
+    controller = ShowController([item], {str(deck): prepared}, AudioBus(), ShowSettings(
+        None, None, windowed=True, talk_minutes=0, auto_start=0, cache_root=tmp_path / "cache"))
+    controller.start(0)
+    controller.start_talk()
+    try:
+        film = controller.players[0]
+        picture = film.video_item
+        assert film.started and film.last_page == 1
+        wait_for(lambda: film.player.position() > 300, 3000)
+        controller.next()  # slide 2: still playing, picture hidden but alive
+        stage = controller.audience.stage
+        assert controller.page == 1 and controller.players == [film] and not film._closed
+        assert film.video_item is None and film.kept_item is picture and picture in stage.kept
+        assert not picture.isVisible() and not stage.videos
+        wait_for(lambda: False, 500)
+        controller.next()  # slide 3: past its 2 slides
+        assert controller.page == 2 and film._closed and not stage.kept and not controller.players
+    finally:
+        controller.stop()

@@ -19,10 +19,25 @@ import wave
 import weakref
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtCore import Q_ARG, QMetaObject, QObject, Qt, QUrl, Signal
 from PySide6.QtMultimedia import QAudioDevice, QAudioOutput, QMediaDevices, QMediaPlayer
 
 MAX_GAIN = 2.0
+
+
+def media_call(player: QMediaPlayer, method: str, arg=None):
+    """Call a QMediaPlayer slot (play, pause, stop, setPosition, setSource) from Qt's event loop.
+
+    Never call these straight from Python: they can wait for one of Qt's media threads while
+    Python holds the GIL, and that thread may need the GIL itself (to tidy up an audio renderer
+    connected to our PySide-wrapped QAudioOutput, after a seek or a loop). Both then wait forever:
+    the whole show freezes. Queued, the call runs inside Qt with the GIL free."""
+    if arg is None:
+        QMetaObject.invokeMethod(player, method, Qt.QueuedConnection)
+    elif isinstance(arg, QUrl):
+        QMetaObject.invokeMethod(player, method, Qt.QueuedConnection, Q_ARG(QUrl, arg))
+    else:
+        QMetaObject.invokeMethod(player, method, Qt.QueuedConnection, Q_ARG("qint64", int(arg)))
 
 
 class AudioBus(QObject):
@@ -120,9 +135,9 @@ class AudioBus(QObject):
         if self._test_player is None:
             self._test_player = QMediaPlayer(self)
             self._test_player.setAudioOutput(self.create_output(self._test_player))
-            self._test_player.setSource(QUrl.fromLocalFile(str(_test_tone())))
-        self._test_player.setPosition(0)
-        self._test_player.play()
+            media_call(self._test_player, "setSource", QUrl.fromLocalFile(str(_test_tone())))
+        media_call(self._test_player, "setPosition", 0)
+        media_call(self._test_player, "play")
 
 
 def _test_tone() -> Path:

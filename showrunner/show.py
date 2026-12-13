@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import system
-from .audio import AudioBus
+from .audio import AudioBus, media_call
 from .library import Presentation
 from .prepare import Prepared, is_animated, is_current, prepare
 
@@ -192,6 +192,7 @@ class StageView(QGraphicsView):
         self.on_resize = None
         self.on_video_click = None  # callback(video_item) -> True when that click was used
         self.full_video = None      # a video playing full screen (PowerPoint's Play Full Screen)
+        self.kept: list = []        # hidden pictures of videos whose sound plays across slides
         self.backdrop = self.scene().addRect(QRectF(), Qt.NoPen, QColor("black"))
         self.backdrop.setZValue(5)
         self.backdrop.hide()
@@ -249,6 +250,21 @@ class StageView(QGraphicsView):
                         event.accept()
                         return
         event.ignore()  # On to the window: Next / Back
+
+    def keep_video(self, item):
+        """A video playing across slides: its sound goes on, its picture stays hidden until it closes.
+        (Detaching the picture with setVideoOutput(None) instead locks up Qt's FFmpeg backend on macOS.)"""
+        self.videos = [(i, r) for i, r in self.videos if i is not item]
+        if self.full_video is item:
+            self.set_full_screen(None)
+        item.setVisible(False)
+        self.kept.append(item)
+
+    def forget_video(self, item):
+        if item in self.kept:
+            self.kept.remove(item)
+            self.scene().removeItem(item)
+            item.deleteLater()
 
     def clear_videos(self):
         self.set_full_screen(None)
@@ -598,10 +614,11 @@ class ClipPlayer(QObject):
             self.player.setVideoOutput(video_item)
         self.player.mediaStatusChanged.connect(self._status)
         self.player.positionChanged.connect(self._position)
-        self.player.setSource(QUrl.fromLocalFile(str(path)))
+        media_call(self.player, "setSource", QUrl.fromLocalFile(str(path)))
         self.started = False
         self._ended = False
         self._closed = False
+        self.kept_item = None
         if self.fade_in_ms:
             self._set_fade(0.0)
 
@@ -609,21 +626,21 @@ class ClipPlayer(QObject):
         if self._closed:
             return  # A delayed start that fires after the slide was left.
         if self._ended or self.player.position() < self.start_ms:
-            self.player.setPosition(self.start_ms)
+            media_call(self.player, "setPosition", self.start_ms)
             self._ended = False
         self.started = True
-        self.player.play()
+        media_call(self.player, "play")
 
     def toggle(self):
         from PySide6.QtMultimedia import QMediaPlayer
 
         if self.player.playbackState() == QMediaPlayer.PlayingState:
-            self.player.pause()
+            media_call(self.player, "pause")
         else:
             self.play()
 
     def restart(self):
-        self.player.setPosition(self.start_ms)
+        media_call(self.player, "setPosition", self.start_ms)
         self._ended = False
         self.play()
 
@@ -639,8 +656,10 @@ class ClipPlayer(QObject):
         return duration - max(END_MARGIN_MS, self.cut_end_ms)
 
     def _position(self, position: int):
+        if self._closed:
+            return
         if self.start_ms and position < self.start_ms - 150 and self.started and not self._ended:
-            self.player.setPosition(self.start_ms)  # Trimmed start (asked before the file had loaded)
+            media_call(self.player, "setPosition", self.start_ms)  # Trimmed start (asked before it had loaded)
             return
         # Pause just before the end: Qt 6.12's FFmpeg backend can lock up the whole app when a
         # stream plays into end-of-media. Losing the last fraction of a second is inaudible.
@@ -654,10 +673,10 @@ class ClipPlayer(QObject):
             self._set_fade(factor)
         if not self._ended and end > 0 and position >= end:
             if self.loop:
-                self.player.setPosition(self.start_ms)  # Loop until Stopped
+                media_call(self.player, "setPosition", self.start_ms)  # Loop until Stopped
                 return
             self._ended = True
-            self.player.pause()
+            media_call(self.player, "pause")
             self.ended.emit()
 
     def _set_fade(self, factor: float):
@@ -668,27 +687,29 @@ class ClipPlayer(QObject):
     def _status(self, status):
         from PySide6.QtMultimedia import QMediaPlayer
 
+        if self._closed:
+            return
         if status == QMediaPlayer.LoadedMedia and self.start_ms and self.player.position() < self.start_ms:
-            self.player.setPosition(self.start_ms)  # Trim: ready at the right frame before it plays
+            media_call(self.player, "setPosition", self.start_ms)  # Trim: ready at the right frame
         if status == QMediaPlayer.EndOfMedia and not self._ended:
             if self.loop:
-                self.player.setPosition(self.start_ms)
-                self.player.play()
+                media_call(self.player, "setPosition", self.start_ms)
+                media_call(self.player, "play")
                 return
             self._ended = True
             self.ended.emit()
 
     def detach_video(self):
-        """Leave the picture behind (the slide changed) but keep the sound going."""
+        """The slide changed but the sound goes on: the picture item is kept (hidden) by the stage.
+        Never setVideoOutput(None) on a live player: that locks up Qt's FFmpeg backend on macOS."""
         if self.video_item is not None:
-            self.player.setVideoOutput(None)
-            self.video_item = None
+            self.kept_item, self.video_item = self.video_item, None
 
     def close(self):
         self._closed = True
-        self.player.stop()
-        self.player.setSource(QUrl())
-        self.deleteLater()
+        media_call(self.player, "stop")
+        media_call(self.player, "setSource", QUrl())
+        self.deleteLater()  # Runs after the two calls above (posted events keep their order).
 
 
 # --- controller -------------------------------------------------------------------
@@ -1064,11 +1085,17 @@ class ShowController(QObject):
 
     def _stop_clips(self, keep=()):
         self.advance_timer.stop()
+        stage = self.audience.stage
         for player in self.players:
             if player in keep:
+                item = player.video_item
                 player.detach_video()  # Its sound carries on; the picture belongs to the old slide.
+                if item is not None:
+                    stage.keep_video(item)
             else:
                 player.close()
+                if player.kept_item is not None:
+                    stage.forget_video(player.kept_item)
         self.players = list(keep)
         self.pending_clicks = []
         self.audience.stage.clear_videos()
