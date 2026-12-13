@@ -43,7 +43,20 @@ jobs:
         env:
           SHOWRUNNER_X11: "1"
           SHOWRUNNER_WM: ${{ matrix.wm }}
-        run: python -m pytest -s -v tests/test_x11_screens.py
+        run: python -m pytest -s -v tests/test_x11_screens.py 2>&1 | tee /tmp/x11.log; exit "${PIPESTATUS[0]}"
+      - name: Report (readable on the run page without logging in)
+        if: always()
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          lines = Path("/tmp/x11.log").read_text(errors="replace").splitlines() if Path("/tmp/x11.log").exists() else []
+          keep = [l for l in lines if l.startswith(("PASS", "OK", "Qt sees", "mirrored", "extended", "$ xrandr"))
+                  or "Error" in l or "assert" in l.lower() or "Traceback" in l or 'File "' in l]
+          text = "
+".join((keep or lines)[-90:]) or "no output"
+          print("::notice title=x11 ${{ matrix.wm }}::" + text.replace("%", "%25").replace("", "").replace("
+", "%0A"))
+          EOF
       - name: Xorg log
         if: failure()
         run: tail -100 /tmp/xorg.log; cat /tmp/wm.log || true

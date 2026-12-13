@@ -98,7 +98,8 @@ def label(screen: QScreen, number: int) -> str:
     if not name or name.startswith("\\\\.\\"):  # Windows device path like \\.\DISPLAY2: not helpful
         name = next((d.name for d in external + found if d.name), "Screen")
     connection = next((d.connection for d in external if d.connection), "")
-    size = f"{g.width()}×{g.height()}" + (f", {connection}" if connection else "")
+    dpr = screen.devicePixelRatio()  # Real pixels, as on the beamer's box - not the scaled size.
+    size = f"{round(g.width() * dpr)}×{round(g.height() * dpr)}" + (f", {connection}" if connection else "")
     if is_builtin(screen):
         role = "this laptop's own screen"
     elif screen is QGuiApplication.primaryScreen():

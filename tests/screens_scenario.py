@@ -87,8 +87,10 @@ assert window.minimumSizeHint().height() <= 600, window.minimumSizeHint()
 combo_labels = [window.beamer_combo.itemText(i) for i in range(window.beamer_combo.count())]
 assert len(combo_labels) == len(scenario["screens"]), combo_labels
 assert [s.name() for s in screens.ordered()] == scenario["order"], [s.name() for s in screens.ordered()]
-for number, text in enumerate(combo_labels, 1):
+for number, (text, screen) in enumerate(zip(combo_labels, screens.ordered()), 1):
     assert text.startswith(f"{number} · "), text
+    real_size = next(f"{s['width']}×{s['height']}" for s in scenario["screens"] if s["name"] == screen.name())
+    assert f"({real_size}" in text, (text, real_size)  # Real pixels, also on a scaled screen
 if scenario.get("builtin"):
     assert sum("this laptop's own screen" in t for t in combo_labels) == 1, combo_labels
 

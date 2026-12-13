@@ -169,6 +169,9 @@ class FakeScreen:
     def manufacturer(self):
         return self._manufacturer
 
+    def devicePixelRatio(self):
+        return 1.0
+
     def geometry(self):
         from PySide6.QtCore import QRect
 
