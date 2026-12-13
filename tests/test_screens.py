@@ -186,12 +186,14 @@ class FakeScreen:
     (FakeScreen("HDMI-1", "EPSON PJ", "Seiko Epson"), False),
     (FakeScreen("Generic PnP Monitor"), False),
 ])
-def test_builtin_detection(screen, builtin):
+def test_builtin_detection(screen, builtin, monkeypatch):
+    monkeypatch.setattr(screens, "_native", lambda: [])  # Names only (Linux, or the OS gave nothing)
     assert screens.is_builtin(screen) is builtin
 
 
-def test_labels_are_readable():
+def test_labels_are_readable(monkeypatch):
     QApplication.instance() or QApplication([])
+    monkeypatch.setattr(screens, "_native", lambda: [])
     assert screens.label(FakeScreen("\\\\.\\DISPLAY2"), 2).startswith("2 · Screen (1280×800)")
     assert "probably the beamer" in screens.label(FakeScreen("HDMI-1", "EPSON PJ"), 2)
     assert "this laptop's own screen" in screens.label(FakeScreen("eDP-1"), 1)
@@ -232,7 +234,7 @@ def test_os_display_info_on_this_computer(tmp_path):
         "from showrunner import native_displays, screens",
         "app = QApplication([])",
         "found = native_displays.displays()",
-        "assert found, 'no displays reported'",
+        "if not found: print('NONE'); raise SystemExit(0)",
         "for s in app.screens():",
         "    assert screens.native(s), ('no OS display at', s.name(), s.geometry(), found)",
         "    print(screens.label(s, 1))",
@@ -242,4 +244,6 @@ def test_os_display_info_on_this_computer(tmp_path):
     env.pop("QT_QPA_PLATFORM", None)
     result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
     print(result.stdout)
+    if "NONE" in result.stdout and os.environ.get("CI"):
+        pytest.skip("headless CI machine: its display system reports no displays")
     assert result.returncode == 0 and "OK" in result.stdout, result.stdout + result.stderr
