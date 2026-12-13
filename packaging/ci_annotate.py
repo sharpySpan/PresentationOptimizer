@@ -13,8 +13,11 @@ def prop(text: str) -> str:
     return clean(text).replace(":", "%3A").replace(",", "%2C")[:200]
 
 
-def hang_trace(path: str = "hang-trace.txt") -> None:
+def hang_trace(path: str = "") -> None:
     """Written by tests/conftest.py when a test hung or crashed: every thread's stack."""
+    import os
+
+    path = path or os.environ.get("SHOWRUNNER_HANG_TRACE", "hang-trace.txt")
     try:
         text = open(path, encoding="utf-8", errors="replace").read()
     except OSError:
