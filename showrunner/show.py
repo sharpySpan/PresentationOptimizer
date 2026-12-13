@@ -511,7 +511,9 @@ class ConsoleWindow(QWidget):
         self.clips_label.setText("Media on this slide:" if clips else "")
         for n, (clip, player) in enumerate(zip(clips, players), 1):
             icon = "🎬" if clip.kind == "video" else "🔊"
-            button = _button(f"{icon} {n} ▶/❚❚", "Play / pause")
+            silent = getattr(clip, "volume", 1.0) <= 0
+            button = _button(f"{icon} {n} ▶/❚❚" + ("  🔇" if silent else ""),
+                             "Play / pause" + (" - muted in the presentation itself, plays without sound" if silent else ""))
             button.clicked.connect(player.toggle)
             self.clips_row.addWidget(button)
         self.clips_row.addStretch(1)
@@ -526,12 +528,12 @@ class ConsoleWindow(QWidget):
 class ClipPlayer(QObject):
     ended = Signal()
 
-    def __init__(self, path: Path, bus: AudioBus, video_item=None, parent=None):
+    def __init__(self, path: Path, bus: AudioBus, video_item=None, parent=None, volume: float = 1.0):
         super().__init__(parent)
         from PySide6.QtMultimedia import QMediaPlayer
 
         self.player = QMediaPlayer(self)
-        self.player.setAudioOutput(bus.create_output(self.player))
+        self.player.setAudioOutput(bus.create_output(self.player, volume))
         if video_item is not None:
             self.player.setVideoOutput(video_item)
         self.player.mediaStatusChanged.connect(self._status)
@@ -883,7 +885,8 @@ class ShowController(QObject):
                                             tuple(clip.rect or (0, 0, 1, 1)))
                 continue
             video_item = self.audience.stage.add_video(tuple(clip.rect or (0, 0, 1, 1))) if clip.kind == "video" else None
-            player = ClipPlayer(prepared.path(clip.file, self.source.item.path), self.bus, video_item, self)
+            player = ClipPlayer(prepared.path(clip.file, self.source.item.path), self.bus, video_item, self,
+                                volume=clip.volume)
             self.players.append(player)
             if clip.autoplay:
                 player.play()

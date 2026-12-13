@@ -27,7 +27,7 @@ from PySide6.QtCore import QObject, Signal
 from . import convert, loudness, pptx_info, system
 from .library import DECK_KINDS, Kind, Presentation, fresh_paired_pdf, paired_pdf, resolve_web_url
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 CACHE_DIRNAME = ".showrunner"
 SOURCE = "@source"  # Placeholder for "the original file", so caches survive moving the folder.
 
@@ -38,6 +38,7 @@ class Clip:
     kind: str                                   # "audio" / "video" / "gif"
     rect: list[float] | None = None             # x, y, w, h as slide fractions (video, gif)
     autoplay: bool = False
+    volume: float = 1.0                         # PowerPoint's own volume for this clip (0 = muted)
 
 
 @dataclass
@@ -257,18 +258,21 @@ def _prepare_media(zf, media, item: Presentation, result: Prepared, folder: Path
             return Clip(gif.name, "gif", rect, True)
         gif.unlink()  # A still GIF already looks right in the PDF.
         return None
+    volume = getattr(media, "volume", 1.0)
+    if media.kind == "audio" and volume <= 0:
+        return None  # A sound muted in PowerPoint: nothing to play.
     source = _media_source(zf, media, item.path.parent, folder, n, result)
     if source is None:
         return None
-    progress(f"Levelling sound ({n})…")
+    progress(f"Levelling sound ({n})…" if volume > 0 else f"Preparing video ({n})…")
     try:
-        out = loudness.normalize(source, folder / f"clip{n}", media.kind)
+        out = loudness.normalize(source, folder / f"clip{n}", media.kind, silent=volume <= 0)
         if source.parent == folder:
             source.unlink(missing_ok=True)  # Raw extract no longer needed.
     except loudness.MediaError as exc:
         result.warnings.append(f"A {media.kind} could not be levelled ({exc}); it plays as-is.")
         out = source
-    return Clip(out.name if out.parent == folder else str(out), media.kind, rect, media.autoplay)
+    return Clip(out.name if out.parent == folder else str(out), media.kind, rect, media.autoplay, volume)
 
 
 def _media_source(zf, media, source_folder: Path, folder: Path, n: int, result: Prepared) -> Path | None:

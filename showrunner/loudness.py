@@ -64,14 +64,19 @@ def _loudnorm_filter(m: dict) -> str:
             f":measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true")
 
 
-def normalize(src: Path, dest_stem: Path, kind: str) -> Path:
+def normalize(src: Path, dest_stem: Path, kind: str, silent: bool = False) -> Path:
     """Write a loudness-normalized copy. kind is 'audio' or 'video'. Returns the new file.
 
     H.264 video is copied untouched (fast). Anything else (iPhone HEVC, ProRes, WMV, ...) is
     re-encoded to H.264, the one codec every computer plays without extra codec packs.
+    silent: a video muted in PowerPoint - picture only, its sound is left out (and not measured).
     """
-    m = measure(src)
-    audio_args = ["-af", _loudnorm_filter(m), "-ar", "48000", "-c:a", "aac", "-b:a", "192k"] if m else ["-c:a", "aac", "-b:a", "192k"]
+    if silent:
+        audio_args = ["-an"]
+    else:
+        m = measure(src)
+        audio_args = (["-af", _loudnorm_filter(m), "-ar", "48000", "-c:a", "aac", "-b:a", "192k"] if m
+                      else ["-c:a", "aac", "-b:a", "192k"])
     if kind == "audio":
         dest = dest_stem.with_suffix(".m4a")
         result = _run(["-y", "-i", str(src), "-vn", "-map", "0:a:0", *audio_args, str(dest)])
@@ -80,7 +85,7 @@ def normalize(src: Path, dest_stem: Path, kind: str) -> Path:
         return dest
 
     dest = dest_stem.with_suffix(".mkv")
-    maps = ["-map", "0:v:0", "-map", "0:a:0?"]
+    maps = ["-map", "0:v:0"] if silent else ["-map", "0:v:0", "-map", "0:a:0?"]
     result = None
     if video_codec(src) == "h264":
         result = _run(["-y", "-i", str(src), *maps, "-c:v", "copy", *audio_args, str(dest)])

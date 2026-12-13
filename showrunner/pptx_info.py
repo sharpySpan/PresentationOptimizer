@@ -32,6 +32,7 @@ class MediaRef:
     external: str | None      # file name when only linked (the classic "no sound on the day")
     rect: tuple[float, float, float, float] | None  # x, y, w, h as fractions of the slide
     autoplay: bool
+    volume: float = 1.0       # PowerPoint's own volume for this clip: 0 = muted, 1 = 100%
 
 
 @dataclass
@@ -101,6 +102,23 @@ def _autoplay_shape_ids(slide) -> set[str]:
     return ids
 
 
+def _media_volumes(slide) -> dict[str, float]:
+    """Shape id -> volume set in PowerPoint (Playback > Volume, or muted): 0.0 .. 1.0."""
+    volumes = {}
+    for node in slide.iterfind(".//p:timing//p:cMediaNode", NS):
+        target = node.find(".//p:spTgt", NS)
+        if target is None:
+            continue
+        try:
+            volume = int(node.get("vol", "100000")) / 100000
+        except ValueError:
+            volume = 1.0
+        if node.get("mute") in ("1", "true"):
+            volume = 0.0
+        volumes[target.get("spid")] = max(0.0, min(1.0, volume))
+    return volumes
+
+
 def _kind_for(name: str, tag_kind: str | None) -> str:
     ext = posixpath.splitext(name.lower())[1]
     if ext in VIDEO_EXTENSIONS:
@@ -132,10 +150,13 @@ def read_deck(path) -> DeckInfo:
                 if target.endswith(".xml") and "/notesSlides/" in target and target in zf.namelist():
                     info.notes = _notes_text(zf, target)
             autoplay = _autoplay_shape_ids(slide)
+            volumes = _media_volumes(slide)
             tree = slide.find("p:cSld/p:spTree", NS)
             for pic, place in _pictures(tree, IDENTITY) if tree is not None else ():
                 media = _media_for_pic(pic, rels, cx, cy, autoplay, place)
                 if media:
+                    if media.kind != "gif":
+                        media.volume = volumes.get(_shape_id(pic), 1.0)
                     info.media.append(media)
             slides.append(info)
         return DeckInfo(slides, cx / cy if cy else 16 / 9)
@@ -217,7 +238,10 @@ def _media_for_pic(pic, rels, cx, cy, autoplay_ids, place=IDENTITY) -> MediaRef 
         return None
 
     rect = _rect(pic, cx, cy, place)
-    cnv = pic.find("p:nvPicPr/p:cNvPr", NS)
-    shape_id = cnv.get("id") if cnv is not None else None
     kind = _kind_for(part or external, tag_kind)
-    return MediaRef(kind, part, None if part else external, rect, shape_id in autoplay_ids)
+    return MediaRef(kind, part, None if part else external, rect, _shape_id(pic) in autoplay_ids)
+
+
+def _shape_id(pic) -> str | None:
+    cnv = pic.find("p:nvPicPr/p:cNvPr", NS)
+    return cnv.get("id") if cnv is not None else None

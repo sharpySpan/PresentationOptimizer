@@ -41,16 +41,20 @@ class AudioBus(QObject):
 
     # --- outputs ---------------------------------------------------------
 
-    def create_output(self, parent: QObject) -> QAudioOutput:
+    def create_output(self, parent: QObject, volume: float = 1.0) -> QAudioOutput:
+        """volume: the clip's own volume from PowerPoint (0 = muted), on top of the master level."""
         output = QAudioOutput(self.device, parent)
+        output.setProperty("clip_volume", max(0.0, min(1.0, volume)))
         self._apply(output)
         self._outputs.add(output)
         return output
 
     def _apply(self, output: QAudioOutput):
         output.setDevice(self.device)
-        output.setVolume(self.gain / MAX_GAIN)
-        output.setMuted(self.muted)
+        clip_volume = output.property("clip_volume")
+        clip_volume = 1.0 if clip_volume is None else float(clip_volume)
+        output.setVolume(self.gain / MAX_GAIN * clip_volume)
+        output.setMuted(self.muted or clip_volume <= 0)
 
     def _apply_all(self):
         for output in list(self._outputs):
