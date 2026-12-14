@@ -61,8 +61,27 @@ def installed_soffice(root: Path | None = None) -> Path | None:
     name = "soffice.exe" if IS_WINDOWS else "soffice"
     for candidate in sorted(root.rglob(name)):
         if candidate.parent.name == "program":
+            if IS_WINDOWS:
+                place_fonts(root, candidate.parent.parent)
             return candidate
     return None
+
+
+def place_fonts(root: Path, install: Path):
+    """msiexec /a unpacks LibreOffice's own fonts (Carlito, Caladea, Liberation, DejaVu, ...) into <root>/Fonts,
+    meant for the Windows font folder, where LibreOffice doesn't look: it loads share/fonts/truetype.
+    Without this, Calibri-, Arial- or Times-sized stand-ins are missing and text wraps differently."""
+    source = root / "Fonts"
+    if not source.is_dir():
+        return
+    target = install / "share" / "fonts" / "truetype"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for font in source.iterdir():
+            if font.suffix.lower() in (".ttf", ".otf", ".ttc") and not (target / font.name).exists():
+                shutil.copy2(font, target / font.name)
+    except OSError:
+        pass  # Read-only or in use: fonts are a nicety, conversion still works.
 
 
 def latest_version(listing_html: str) -> str:

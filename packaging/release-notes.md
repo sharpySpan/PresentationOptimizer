@@ -18,6 +18,8 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 
 ## New in 1.3.4
 - Titles from Canva no longer break in the middle of a word ("Projectio / ns") when LibreOffice prepares the slides. Canva's embedded fonts are now used (they were replaced by a wider stand-in), and text boxes get a little room for LibreOffice's slightly wider letter spacing. Decks are prepared again once after updating.
+- Fonts that are neither in the file nor on this computer are now named in the deck's warnings (they are drawn in a stand-in font, so text can look different or wrap).
+- Windows: the LibreOffice that Showrunner downloads now finds its own fonts (Carlito, Caladea, Liberation, DejaVu, ...), so decks in Calibri, Cambria, Arial or Times keep their exact line breaks even where those fonts are missing.
 
 ## New in 1.3.3
 - → now starts every video set to *When Clicked On*, one by one, also muted ones. In 1.3.0/1.3.1 muted videos were skipped, so on some slides → started the videos and on others it went straight to the next slide.

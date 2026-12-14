@@ -216,6 +216,11 @@ def _use_converted(item: Presentation, result: Prepared, folder: Path, pdf: Path
         deck_src = folder / "deck-source.pptx" if pptx != item.path else item.path
         if pptx != item.path:
             shutil.copyfile(pptx, deck_src)
+        from . import fonts
+
+        font_warning = fonts.warning(deck_src)
+        if font_warning:
+            result.warnings.append(font_warning)
     _prepare_pdf(item, result, folder / "slides.pdf", deck_src, progress)
     if deck_src is not None and deck_src != item.path:
         deck_src.unlink(missing_ok=True)
