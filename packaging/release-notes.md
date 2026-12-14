@@ -16,6 +16,9 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 
 **Nothing to set up.** Install, open, and put the presentations in *Documents → Showrunner Presentations* (or drag them onto the list). If the computer has no PowerPoint or Keynote, Showrunner downloads the free LibreOffice converter by itself the first time it starts (~350 MB, one time only, no admin rights needed).
 
+## New in 1.3.4
+- Titles from Canva no longer break in the middle of a word ("Projectio / ns") when LibreOffice prepares the slides. Canva's embedded fonts are now used (they were replaced by a wider stand-in), and text boxes get a little room for LibreOffice's slightly wider letter spacing. Decks are prepared again once after updating.
+
 ## New in 1.3.3
 - → now starts every video set to *When Clicked On*, one by one, also muted ones. In 1.3.0/1.3.1 muted videos were skipped, so on some slides → started the videos and on others it went straight to the next slide.
 

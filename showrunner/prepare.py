@@ -27,7 +27,7 @@ from PySide6.QtCore import QObject, Signal
 from . import convert, loudness, pptx_info, system
 from .library import DECK_KINDS, Kind, Presentation, fresh_paired_pdf, paired_pdf, resolve_web_url
 
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 CACHE_DIRNAME = ".showrunner"
 SOURCE = "@source"  # Placeholder for "the original file", so caches survive moving the folder.
 
