@@ -568,10 +568,8 @@ class ConsoleWindow(QWidget):
                 tips.append(f"still playing from slide {player.page + 1} (Play Across Slides)")
             elif start == "auto":
                 tips.append("starts by itself" + (f" after {clip.delay:g} s" if clip.delay else ""))
-            elif start == "click" and getattr(clip, "volume", 1.0) <= 0:
-                tips.append("starts when clicked on (click it on the beamer, or use this button)")
             else:
-                tips.append("starts with → / the clicker")
+                tips.append("starts with → / the clicker (or click it on the beamer)")
             if getattr(clip, "loop", False):
                 text += "  🔁"
                 tips.append("loops until the slide changes")
@@ -1032,9 +1030,9 @@ class ShowController(QObject):
                     QTimer.singleShot(int(clip.delay * 1000), player, player.play)
                 else:
                     player.play()
-            elif start == "next" or clip.volume > 0:
-                # 'When Clicked On' with sound: the presenter holds a clicker, not a mouse on the beamer,
-                # so → plays it too. Silent ones (background loops) only start when clicked on.
+            else:
+                # 'On Click' and 'When Clicked On' alike: → starts them one by one, sound or no sound.
+                # The presenter holds a clicker, not a mouse on the beamer (clicking the video works too).
                 self.pending_clicks.append(player)
         self.pending_clicks.sort(key=lambda p: (p.clip.starts != "next", p.clip.order))
         self.advance_timer.stop()

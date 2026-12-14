@@ -126,7 +126,7 @@ def tree(*pics):
 def options_deck(path: Path, media: Path, use_timings=True):
     """
     Slide 1: 4 = On Click (2nd in the click order), 5 = On Click (1st), 6 = Automatically after 1.5 s,
-             7 = When Clicked On (trigger), silent; 8 = no command at all, with sound;
+             7 = When Clicked On (trigger), muted; 8 = no command at all, with sound;
              after 4 s the slide moves on by itself.
     Slide 2: 9 = background music: Automatically, loops, plays across 2 slides, hidden.
              10 = video, Play Full Screen, trimmed 1 s / 2 s, fades 0.5 s / 0.7 s.
@@ -246,19 +246,21 @@ def test_start_modes_and_click_order(show):
     assert players  # noqa
     assert not p6.started  # Automatically, but after 1.5 s
     assert wait_for(lambda: p6.started, 4000)
-    # Next: first 5 (animation order), then 4, then 8 (When Clicked On but with sound), never silent 7.
-    assert controller.pending_clicks == [p5, p4, p8]
+    # Next: first 5 and 4 (On Click, in animation order), then the When Clicked On ones in slide order,
+    # muted (7) or not (8): a silent video must not behave differently from one without a sound track.
+    assert controller.pending_clicks == [p5, p4, p7, p8]
     controller.next()
     assert p5.started and not p4.started
     controller.next()
-    assert p4.started
-    controller.next()
-    assert p8.started and not p7.started
-    # The silent 'When Clicked On' video starts by clicking it on the beamer.
+    assert p4.started and not p7.started
+    # Clicking a video on the beamer starts it too, and takes it out of the Next order.
     stage = controller.audience.stage
-    item_rect = p7.video_item.sceneBoundingRect()
+    item_rect = p8.video_item.sceneBoundingRect()
     QTest.mouseClick(stage.viewport(), Qt.LeftButton, pos=stage.mapFromScene(item_rect.center()))
-    assert p7.started and controller.page == 0
+    assert p8.started and controller.page == 0 and controller.pending_clicks == [p7]
+    controller.next()
+    assert p7.started and controller.page == 0  # the muted one
+    assert not controller.pending_clicks
     # A click next to the videos still means Next.
     QTest.mouseClick(stage.viewport(), Qt.LeftButton, pos=stage.mapFromScene(QPointF(stage.width() - 5,
                                                                                          stage.height() - 5)))

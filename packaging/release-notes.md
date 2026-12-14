@@ -16,6 +16,9 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 
 **Nothing to set up.** Install, open, and put the presentations in *Documents → Showrunner Presentations* (or drag them onto the list). If the computer has no PowerPoint or Keynote, Showrunner downloads the free LibreOffice converter by itself the first time it starts (~350 MB, one time only, no admin rights needed).
 
+## New in 1.3.2
+- → now starts every video set to *When Clicked On*, one by one, also muted ones. In 1.3.0/1.3.1 muted videos were skipped, so on some slides → started the videos and on others it went straight to the next slide.
+
 ## New in 1.3.1
 - **Fixed: the show could freeze** (seen on macOS, possible everywhere) when the slide changed while a video or sound had just jumped (a trimmed start, a loop). Media control now never waits on Qt's media threads while Python is busy.
 - Videos that keep playing across slides no longer risk locking up on macOS.
@@ -24,7 +27,7 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 ## New in 1.3.0
 **Videos and sound play the way the presentation was set up in PowerPoint**
 - Volume and mute per video: muted videos (Canva exports mute most of them) stay silent instead of being levelled up to full loudness.
-- Start: *Automatically* (with its delay), *On Click* (in the animation order, with → or the clicker) and *When Clicked On* (click the video on the beamer; videos with sound also start with →).
+- Start: *Automatically* (with its delay), *On Click* (in the animation order, with → or the clicker) and *When Clicked On* (with → as well, or by clicking the video on the beamer).
 - Loop until Stopped, Play Across Slides (background music), Hide While Not Playing, Play Full Screen, Trim, Fade In / Fade Out.
 - Slides set to advance by themselves (Transitions → After, recorded narrations) do so; the last slide waits for the presenter.
 - The console marks muted 🔇, looping 🔁 and still-playing-from-an-earlier-slide ↪ clips.
