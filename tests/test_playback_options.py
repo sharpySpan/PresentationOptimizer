@@ -291,7 +291,8 @@ def test_across_slides_loop_full_screen_trim_and_fade(show):
         assert film.video_item.size().width() == pytest.approx(stage.slide_rect().width(), abs=2)
         assert wait_for(lambda: film._ended, 8000)
         assert film.player.position() <= 6000 - 2000 + 300  # 2 s cut off the end
-        assert stage.full_video is None and not film.video_item.isVisible()
+        # The pause goes through the event loop (media_call): full screen ends a moment later.
+        assert wait_for(lambda: stage.full_video is None and not film.video_item.isVisible(), 3000)
         # Fade out: the sound went down to (nearly) nothing at the end
         assert film.output.volume() < 0.15 * music.output.volume() + 0.01
         # Background music loops past its 6 s length.
