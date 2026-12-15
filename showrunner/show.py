@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QPushButton, QSlider, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from . import system
+from . import qt_gc, system
 from .audio import AudioBus, free_from_python, media_call
 from .library import Presentation
 from .prepare import Prepared, is_animated, is_current, prepare
@@ -788,6 +788,7 @@ class ShowController(QObject):
     def __init__(self, items: list[Presentation], prepared: dict[str, Prepared], bus: AudioBus,
                  settings: ShowSettings, parent=None, request_prepare=None):
         super().__init__(parent)
+        qt_gc.collect_on_main_thread()
         self.items = items
         self.prepared = prepared  # Shared with the set-up window, which fills in finished preparations.
         self.request_prepare = request_prepare

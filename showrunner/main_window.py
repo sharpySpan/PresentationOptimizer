@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QFrame, QScrollArea, QStyle, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from . import libreoffice, screens, system
+from . import libreoffice, qt_gc, screens, system
 from .audio import AudioBus
 from .library import Presentation, kind_for, load_order, natural_key, needs_converter, save_order
 from .prepare import CACHE_DIRNAME, Prepared, PrepareWorker, is_current, load_cached
@@ -135,6 +135,7 @@ def _thumb_icon(path: Path | None, text: str = "") -> QIcon:
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        qt_gc.collect_on_main_thread()
         self.setWindowTitle("Showrunner")
         self.resize(1240, 800)
         screen = QGuiApplication.primaryScreen().availableGeometry()  # A 1366×768 laptop: fit, don't hang off the screen.
