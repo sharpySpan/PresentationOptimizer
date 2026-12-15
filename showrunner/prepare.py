@@ -27,7 +27,7 @@ from PySide6.QtCore import QObject, Signal
 from . import convert, loudness, pptx_info, system
 from .library import DECK_KINDS, Kind, Presentation, fresh_paired_pdf, paired_pdf, resolve_web_url
 
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 CACHE_DIRNAME = ".showrunner"
 SOURCE = "@source"  # Placeholder for "the original file", so caches survive moving the folder.
 
@@ -49,6 +49,9 @@ class Clip:
     trim: list[float] | None = None             # seconds cut off [the start, the end]
     fade: list[float] = field(default_factory=lambda: [0.0, 0.0])
     order: int = 1_000_000
+    crop: list[float] | None = None             # fraction cut off [left, top, right, bottom] (PowerPoint's Crop)
+    rotation: float = 0.0                       # degrees clockwise
+    flip: list[bool] = field(default_factory=lambda: [False, False])  # horizontal, vertical
 
     @property
     def starts(self) -> str:
@@ -277,7 +280,7 @@ def _prepare_media(zf, media, item: Presentation, result: Prepared, folder: Path
         gif = folder / f"gif{n}.gif"
         gif.write_bytes(zf.read(media.part))
         if is_animated(gif):
-            return Clip(gif.name, "gif", rect, True, start="auto")
+            return Clip(gif.name, "gif", rect, True, start="auto", **_look(media))
         gif.unlink()  # A still GIF already looks right in the PDF.
         return None
     volume = getattr(media, "volume", 1.0)
@@ -300,7 +303,15 @@ def _prepare_media(zf, media, item: Presentation, result: Prepared, folder: Path
                 hide_when_stopped=getattr(media, "hide_when_stopped", False),
                 fullscreen=getattr(media, "fullscreen", False),
                 trim=list(media.trim) if getattr(media, "trim", None) else None,
-                fade=list(getattr(media, "fade", (0.0, 0.0))), order=getattr(media, "order", 1_000_000))
+                fade=list(getattr(media, "fade", (0.0, 0.0))), order=getattr(media, "order", 1_000_000),
+                **_look(media))
+
+
+def _look(media) -> dict:
+    """How the picture sits in its frame: PowerPoint's Crop, Rotate and Flip."""
+    crop = getattr(media, "crop", None)
+    return {"crop": list(crop) if crop else None, "rotation": getattr(media, "rotation", 0.0),
+            "flip": list(getattr(media, "flip", (False, False)))}
 
 
 def _media_source(zf, media, source_folder: Path, folder: Path, n: int, result: Prepared) -> Path | None:

@@ -44,6 +44,10 @@ class MediaRef:
     trim: tuple[float, float] | None = None  # Trim Video/Audio: seconds cut off (the start, the end)
     fade: tuple[float, float] = (0.0, 0.0)          # Fade In / Fade Out in seconds
     order: int = 1_000_000    # place in the click sequence (the animation pane order)
+    # How the picture sits in its frame (Picture/Video Format tab):
+    crop: tuple[float, float, float, float] | None = None  # Crop: fraction cut off left, top, right, bottom
+    rotation: float = 0.0     # degrees clockwise
+    flip: tuple[bool, bool] = (False, False)  # Flip Horizontal, Flip Vertical
 
 
 @dataclass
@@ -313,7 +317,9 @@ def _gif_for_pic(pic, rels, cx, cy, place) -> MediaRef | None:
     target, external = rels.get(rid, (None, True)) if rid else (None, True)
     if external or not target or not target.lower().endswith(".gif"):
         return None
-    return MediaRef("gif", target, None, _rect(pic, cx, cy, place), True)
+    ref = MediaRef("gif", target, None, _rect(pic, cx, cy, place), True)
+    ref.crop, ref.rotation, ref.flip = _picture_format(pic)
+    return ref
 
 
 def _media_for_pic(pic, rels, cx, cy, place=IDENTITY) -> MediaRef | None:
@@ -347,7 +353,32 @@ def _media_for_pic(pic, rels, cx, cy, place=IDENTITY) -> MediaRef | None:
 
     rect = _rect(pic, cx, cy, place)
     kind = _kind_for(part or external, tag_kind)
-    return MediaRef(kind, part, None if part else external, rect, False)
+    ref = MediaRef(kind, part, None if part else external, rect, False)
+    ref.crop, ref.rotation, ref.flip = _picture_format(pic)
+    return ref
+
+
+def _picture_format(pic):
+    """PowerPoint's Crop (a:srcRect, in 1/1000 %; negative = empty margin), Rotate and Flip of a picture/video.
+    The picture never changes: PowerPoint only shows the part inside the crop, stretched to the frame."""
+    crop = None
+    src = pic.find("p:blipFill/a:srcRect", NS)
+    if src is not None:
+        try:
+            sides = tuple(int(src.get(side, 0)) / 100_000 for side in ("l", "t", "r", "b"))
+        except ValueError:
+            sides = (0.0, 0.0, 0.0, 0.0)
+        if any(sides) and 1 - sides[0] - sides[2] > 0.01 and 1 - sides[1] - sides[3] > 0.01:
+            crop = sides
+    xfrm = pic.find("p:spPr/a:xfrm", NS)
+    rotation, flip = 0.0, (False, False)
+    if xfrm is not None:
+        try:
+            rotation = (int(xfrm.get("rot", 0)) / 60_000) % 360
+        except ValueError:
+            pass
+        flip = (xfrm.get("flipH") in ("1", "true"), xfrm.get("flipV") in ("1", "true"))
+    return crop, rotation, flip
 
 
 def _shape_id(pic) -> str | None:

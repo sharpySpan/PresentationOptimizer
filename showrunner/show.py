@@ -20,7 +20,7 @@ from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QGuiApplication, QImage, QMovie, QPainter, QPixmap, QScreen, QTransform,
 )
 from PySide6.QtWidgets import (
-    QSizePolicy,
+    QSizePolicy, QGraphicsItem, QGraphicsPixmapItem, QGraphicsRectItem,
     QApplication, QComboBox, QFrame, QGraphicsScene, QGraphicsView, QGridLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QPushButton, QSlider, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
@@ -54,6 +54,20 @@ class Mode(Enum):
 
 
 # --- rendering -----------------------------------------------------------------
+
+@dataclass
+class Look:
+    """How a picture sits in its frame on the slide (PowerPoint's Crop, Rotate, Flip)."""
+    crop: tuple[float, float, float, float] | None = None  # fraction cut off left, top, right, bottom
+    rotation: float = 0.0
+    flip: tuple[bool, bool] = (False, False)
+
+    @classmethod
+    def of(cls, clip) -> "Look":
+        crop = getattr(clip, "crop", None)
+        return cls(tuple(crop) if crop else None, float(getattr(clip, "rotation", 0.0) or 0.0),
+                   tuple(getattr(clip, "flip", None) or (False, False)))
+
 
 class SlideSource:
     """Pixmaps for one prepared presentation, cached by page and size."""
@@ -193,6 +207,7 @@ class StageView(QGraphicsView):
         self.on_video_click = None  # callback(video_item) -> True when that click was used
         self.full_video = None      # a video playing full screen (PowerPoint's Play Full Screen)
         self.kept: list = []        # hidden pictures of videos whose sound plays across slides
+        self.frames: dict = {}      # id(picture item) -> (slide clip, frame, Look)
         self.backdrop = self.scene().addRect(QRectF(), Qt.NoPen, QColor("black"))
         self.backdrop.setZValue(5)
         self.backdrop.hide()
@@ -210,33 +225,65 @@ class StageView(QGraphicsView):
         self.pix_item.setPixmap(pixmap or QPixmap())
         self._layout()
 
-    def add_video(self, rect: tuple[float, float, float, float]):
+    def add_video(self, rect: tuple[float, float, float, float], look: Look | None = None):
+        """look: PowerPoint's crop/rotate/flip, and the picture stretched to its frame as PowerPoint does.
+        None: a video file of its own, shown whole in its own proportions."""
         from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 
         item = free_from_python(QGraphicsVideoItem())
-        self.scene().addItem(item)
+        item.setAspectRatioMode(Qt.IgnoreAspectRatio if look is not None else Qt.KeepAspectRatio)
+        self._frame(item, look)
         self.videos.append((item, rect))
         self._layout()
         return item
 
-    def add_gif(self, path: Path, rect: tuple[float, float, float, float]):
+    def add_gif(self, path: Path, rect: tuple[float, float, float, float], look: Look | None = None):
         movie = QMovie(str(path), parent=self)
         movie.setCacheMode(QMovie.CacheAll)
-        item = self.scene().addPixmap(QPixmap())
+        item = QGraphicsPixmapItem()
         item.setTransformationMode(Qt.SmoothTransformation)
+        self._frame(item, look or Look())
         movie.frameChanged.connect(lambda _n, item=item, movie=movie: (item.setPixmap(movie.currentPixmap()),
                                                                        self._layout()))
         self.gifs.append((item, movie, rect))
         movie.start()  # QMovie loops the way the GIF says (usually forever), like PowerPoint.
         return movie
 
+    def _frame(self, item, look: Look | None):
+        """item sits in a frame (its place on the slide: shows only the cropped part, rotated and flipped)
+        inside a clip to the slide (PowerPoint shows nothing that hangs over the slide's edge)."""
+        outer = QGraphicsRectItem()
+        outer.setPen(Qt.NoPen)
+        outer.setFlag(QGraphicsItem.ItemClipsChildrenToShape)
+        frame = QGraphicsRectItem(outer)
+        frame.setPen(Qt.NoPen)
+        frame.setFlag(QGraphicsItem.ItemClipsChildrenToShape)
+        item.setParentItem(frame)
+        self.scene().addItem(outer)
+        self.frames[id(item)] = (outer, frame, look)
+
+    def _remove(self, item):
+        outer, _frame, _look = self.frames.pop(id(item), (None, None, None))
+        # The picture leaves its frame first: deleting the frame must not delete a video item the player
+        # still points at (it is deleted on its own, with deleteLater, once the player is done).
+        item.setParentItem(None)
+        if item.scene() is self.scene():
+            self.scene().removeItem(item)
+        if outer is not None:
+            self.scene().removeItem(outer)
+
+    def visible_rect(self, item) -> QRectF:
+        """Where the picture shows on the beamer (cropped, inside the slide)."""
+        outer, frame, _look = self.frames[id(item)]
+        return frame.sceneBoundingRect().intersected(outer.sceneBoundingRect())
+
     def set_full_screen(self, item):
         """item = None: back to the slide."""
-        if self.full_video is not None:
-            self.full_video.setZValue(0)
+        if self.full_video is not None and id(self.full_video) in self.frames:
+            self.frames[id(self.full_video)][0].setZValue(0)
         self.full_video = item
         if item is not None:
-            item.setZValue(10)
+            self.frames[id(item)][0].setZValue(10)
         self.backdrop.setVisible(item is not None)
         self._layout()
 
@@ -245,7 +292,7 @@ class StageView(QGraphicsView):
         if event.button() == Qt.LeftButton and self.on_video_click:
             for item in [self.full_video] if self.full_video is not None else [i for i, _ in reversed(self.videos)]:
                 # A hidden video still has its poster frame in the slide picture, at the same place.
-                if item.sceneBoundingRect().contains(self.mapToScene(event.position().toPoint())):
+                if self.visible_rect(item).contains(self.mapToScene(event.position().toPoint())):
                     if self.on_video_click(item):
                         event.accept()
                         return
@@ -263,19 +310,19 @@ class StageView(QGraphicsView):
     def forget_video(self, item):
         if item in self.kept:
             self.kept.remove(item)
-            self.scene().removeItem(item)
+            self._remove(item)
             item.deleteLater()
 
     def clear_videos(self):
         self.set_full_screen(None)
         for item, _ in self.videos:
-            self.scene().removeItem(item)
+            self._remove(item)
             item.deleteLater()
         self.videos.clear()
         for item, movie, _ in self.gifs:
             movie.stop()
             movie.deleteLater()
-            self.scene().removeItem(item)
+            self._remove(item)
         self.gifs.clear()
 
     def resizeEvent(self, event):
@@ -299,17 +346,40 @@ class StageView(QGraphicsView):
             self.pix_item.setPos(r.topLeft())
             self.pix_item.setScale(r.width() / max(1.0, pixmap.deviceIndependentSize().width()))
         self.backdrop.setRect(QRectF(0, 0, self.viewport().width(), self.viewport().height()))
-        for item, (x, y, w, h) in self.videos:
-            if item is self.full_video:
-                x, y, w, h = 0, 0, 1, 1
-            item.setPos(r.x() + x * r.width(), r.y() + y * r.height())
-            item.setSize(QSizeF(w * r.width(), h * r.height()))
-        for item, _, (x, y, w, h) in self.gifs:
+        for item, rect in self.videos:
+            self._place(item, rect, r, full_screen=item is self.full_video)
+        for item, _, rect in self.gifs:
+            if not item.pixmap().isNull():
+                self._place(item, rect, r)
+
+    def _place(self, item, rect, slide: QRectF, full_screen: bool = False):
+        outer, frame, look = self.frames[id(item)]
+        x, y, w, h = rect
+        box = QRectF(slide.x() + x * slide.width(), slide.y() + y * slide.height(), w * slide.width(), h * slide.height())
+        crop, rotation, flip = (look.crop, look.rotation, look.flip) if look else (None, 0.0, (False, False))
+        if full_screen:
+            # Play Full Screen: the whole slide, in the proportions the frame had on the slide.
+            aspect = box.width() / box.height() if look and box.height() > 0 else slide.width() / max(slide.height(), 1)
+            fw, fh = (slide.width(), slide.width() / aspect) if aspect >= slide.width() / max(slide.height(), 1) \
+                else (slide.height() * aspect, slide.height())
+            box = QRectF(slide.center().x() - fw / 2, slide.center().y() - fh / 2, fw, fh)
+            rotation, flip = 0.0, (False, False)
+        outer.setRect(slide)
+        frame.setPos(box.topLeft())
+        frame.setRect(QRectF(0, 0, box.width(), box.height()))
+        cx, cy = box.width() / 2, box.height() / 2
+        turn = QTransform().translate(cx, cy).rotate(rotation).scale(-1 if flip[0] else 1, -1 if flip[1] else 1)
+        frame.setTransform(turn.translate(-cx, -cy))
+        # The whole picture, sized so that its cropped part fills the frame (stretched, as PowerPoint does).
+        left, top, right, bottom = crop or (0.0, 0.0, 0.0, 0.0)
+        full_w = box.width() / max(0.01, 1 - left - right)
+        full_h = box.height() / max(0.01, 1 - top - bottom)
+        item.setPos(-left * full_w, -top * full_h)
+        if isinstance(item, QGraphicsPixmapItem):
             size = item.pixmap().size()
-            if size.isEmpty():
-                continue
-            item.setPos(r.x() + x * r.width(), r.y() + y * r.height())
-            item.setTransform(QTransform.fromScale(w * r.width() / size.width(), h * r.height() / size.height()))
+            item.setTransform(QTransform.fromScale(full_w / max(1, size.width()), full_h / max(1, size.height())))
+        else:
+            item.setSize(QSizeF(full_w, full_h))
 
 
 class Toast(QLabel):
@@ -1016,9 +1086,10 @@ class ShowController(QObject):
         for clip in clips:
             if clip.kind == "gif":
                 self.audience.stage.add_gif(prepared.path(clip.file, self.source.item.path),
-                                            tuple(clip.rect or (0, 0, 1, 1)))
+                                            tuple(clip.rect or (0, 0, 1, 1)), Look.of(clip))
                 continue
-            video_item = self.audience.stage.add_video(tuple(clip.rect or (0, 0, 1, 1))) if clip.kind == "video" else None
+            video_item = (self.audience.stage.add_video(tuple(clip.rect or (0, 0, 1, 1)), Look.of(clip))
+                          if clip.kind == "video" else None)
             player = ClipPlayer(prepared.path(clip.file, self.source.item.path), self.bus, video_item, self,
                                 volume=clip.volume, clip=clip, page=page)
             player.player.playbackStateChanged.connect(lambda _s, p=player: self._clip_state(p))
