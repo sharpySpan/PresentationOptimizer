@@ -16,6 +16,9 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 
 **Nothing to set up.** Install, open, and put the presentations in *Documents → Showrunner Presentations* (or drag them onto the list). If the computer has no PowerPoint or Keynote, Showrunner downloads the free LibreOffice converter by itself the first time it starts (~350 MB, one time only, no admin rights needed).
 
+## New in 1.3.7
+- Videos filmed upright on a phone now play upright. On Windows they played sideways and stretched as soon as they started, because the phone only marks such a video as "turn 90°" and that mark was ignored. These videos are now turned during preparation. Decks are prepared again once after updating.
+
 ## New in 1.3.6
 - Videos cropped in PowerPoint now play cropped: only the part inside the crop shows, filling the video's frame. Before, the whole uncropped video was squeezed into the frame. Rotated and flipped videos and GIFs play turned and flipped, and nothing hangs over the edge of the slide any more. Decks are prepared again once after updating.
 - Fixed a rare freeze when a show started while a presentation was still being prepared (seen on Linux).

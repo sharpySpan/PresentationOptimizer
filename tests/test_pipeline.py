@@ -103,6 +103,20 @@ def test_video_normalized_keeps_picture(tmp_path, media):
     assert loudness.video_frame(out, tmp_path / "frame.png")
 
 
+def test_phone_video_with_rotate_tag_is_prepared_upright(tmp_path, media):
+    """Filmed upright on a phone: landscape frames plus a rotate tag. Qt's Windows player ignores the
+    tag (sideways, stretched), so the prepared copy must be upright itself, without a tag."""
+    phone = tmp_path / "phone.mp4"
+    ffmpeg("-display_rotation", "90", "-i", str(media / "clip.mp4"), "-c", "copy", str(phone))
+    assert loudness.video_codec(phone) == "h264" and loudness.video_rotation(phone) == 90
+    out = loudness.normalize(phone, tmp_path / "v", "video")
+    assert loudness.video_rotation(out) == 0
+    probe = subprocess.run([loudness.ffmpeg_exe(), "-hide_banner", "-i", str(out)], capture_output=True, text=True)
+    assert ", 240x320" in probe.stderr  # 320x240 turned upright
+    # Untagged H.264 is still copied as it is.
+    assert loudness.video_rotation(media / "clip.mp4") == 0
+
+
 def test_prepare_deck_end_to_end(tmp_path, media, monkeypatch):
     folder = tmp_path / "talks"
     folder.mkdir()

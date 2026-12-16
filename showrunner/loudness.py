@@ -35,11 +35,28 @@ def _run(args: list[str], timeout: float = 1800) -> subprocess.CompletedProcess:
         raise MediaError(str(exc)) from exc
 
 
+def _video_info(path: Path) -> tuple[str | None, float]:
+    """(codec, rotation) of the first video stream: codec e.g. 'h264', 'hevc', 'prores'; rotation in
+    degrees from a phone's rotate tag (displaymatrix), 0 when there is none."""
+    stderr = _run(["-i", str(path)], timeout=60).stderr
+    match = re.search(r"Stream #\S+.*?: Video: (\w+)", stderr)
+    if not match:
+        return None, 0.0
+    # This stream's own lines only: up to the next stream (or the end).
+    rest = stderr[match.end():]
+    rest = rest[:m.start()] if (m := re.search(r"\n\s*Stream #", rest)) else rest
+    turn = re.search(r"rotation of (-?[\d.]+) degrees", rest) or re.search(r"\brotate\s*:\s*(-?[\d.]+)", rest)
+    return match.group(1).lower(), (float(turn.group(1)) % 360 if turn else 0.0)
+
+
 def video_codec(path: Path) -> str | None:
     """Codec name of the first video stream, e.g. 'h264', 'hevc', 'prores'."""
-    result = _run(["-i", str(path)], timeout=60)
-    match = re.search(r"Stream #\S+.*?: Video: (\w+)", result.stderr)
-    return match.group(1).lower() if match else None
+    return _video_info(path)[0]
+
+
+def video_rotation(path: Path) -> float:
+    """Degrees a phone video is turned when shown (its rotate tag), 0 when there is none."""
+    return _video_info(path)[1]
 
 
 def measure(path: Path) -> dict | None:
@@ -69,6 +86,8 @@ def normalize(src: Path, dest_stem: Path, kind: str, silent: bool = False) -> Pa
 
     H.264 video is copied untouched (fast). Anything else (iPhone HEVC, ProRes, WMV, ...) is
     re-encoded to H.264, the one codec every computer plays without extra codec packs.
+    So is video with a rotate tag (filmed upright on a phone): ffmpeg turns the picture itself, because
+    not every player honours the tag (Qt's Windows backend plays it sideways and stretched).
     silent: a video muted in PowerPoint - picture only, its sound is left out (and not measured).
     """
     if silent:
@@ -87,7 +106,7 @@ def normalize(src: Path, dest_stem: Path, kind: str, silent: bool = False) -> Pa
     dest = dest_stem.with_suffix(".mkv")
     maps = ["-map", "0:v:0"] if silent else ["-map", "0:v:0", "-map", "0:a:0?"]
     result = None
-    if video_codec(src) == "h264":
+    if _video_info(src) == ("h264", 0.0):
         result = _run(["-y", "-i", str(src), *maps, "-c:v", "copy", *audio_args, str(dest)])
     if result is None or result.returncode != 0:
         # Max 1080p: a beamer never shows more, and 4K phone video would take ages to re-encode.
