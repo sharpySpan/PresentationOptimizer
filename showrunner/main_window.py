@@ -10,14 +10,15 @@ from pathlib import Path
 from PySide6.QtCore import QFileSystemWatcher, QObject, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
     QFrame, QScrollArea, QStyle, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from . import libreoffice, qt_gc, screens, system
+from . import font_store, keystone, libreoffice, qt_gc, screens, system
 from .audio import AudioBus
-from .library import Presentation, kind_for, load_order, natural_key, needs_converter, save_order
+from .library import Presentation, kind_for, load_order, natural_key, needs_converter, save_link, save_order
 from .prepare import CACHE_DIRNAME, Prepared, PrepareWorker, is_current, load_cached
 from .show import ShowController, ShowSettings
 
@@ -133,6 +134,8 @@ def _thumb_icon(path: Path | None, text: str = "") -> QIcon:
 
 
 class MainWindow(QMainWindow):
+    font_progress = Signal(int, int)  # families done, to do (0, 0 = nothing going on)
+
     def __init__(self):
         super().__init__()
         qt_gc.collect_on_main_thread()
@@ -151,6 +154,7 @@ class MainWindow(QMainWindow):
         self.waiting_for_converter: list[Presentation] = []
         self.download: ConverterDownload | None = None
         self.download_failures = 0
+        self.font_stop: threading.Event | None = None
         self.need_libreoffice = False  # Set when PowerPoint/Keynote is there but fails.
         self.download_retry = QTimer(self, singleShot=True)
         self.download_retry.timeout.connect(self._ensure_converter)
@@ -193,6 +197,10 @@ class MainWindow(QMainWindow):
         reveal.clicked.connect(lambda: self.folder and QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder))))
         top = QHBoxLayout()
         top.addWidget(self.folder_label, 1)
+        link = QPushButton("Add link…")
+        link.setToolTip("A presentation online: Figma, Google Slides, Canva, a website")
+        link.clicked.connect(self._add_link)
+        top.addWidget(link)
         top.addWidget(reveal)
         top.addWidget(choose)
 
@@ -295,7 +303,7 @@ class MainWindow(QMainWindow):
         self.console_combo.setToolTip("Your screen: speaker notes, next slide, timer and sound controls")
         self.beamer_combo.activated.connect(lambda _: self._on_screen_chosen(self.beamer_combo))
         self.console_combo.activated.connect(lambda _: self._on_screen_chosen(self.console_combo))
-        identify = QPushButton("Identify screens")
+        identify = QPushButton("Identify")
         identify.setToolTip("Shows a big number on every screen for a few seconds")
         identify.clicked.connect(self._identify_screens)
         swap = QPushButton("⇅ Swap")
@@ -304,6 +312,10 @@ class MainWindow(QMainWindow):
         screen_buttons = QHBoxLayout()
         screen_buttons.addWidget(identify)
         screen_buttons.addWidget(swap)
+        straighten = QPushButton("Keystone…")
+        straighten.setToolTip("Beamer at an angle? Move the four corners until its picture is straight")
+        straighten.clicked.connect(self._adjust_keystone)
+        screen_buttons.addWidget(straighten)
         screen_buttons.addStretch(1)
         self.screen_hint = QLabel()
         self.screen_hint.setWordWrap(True)
@@ -330,6 +342,11 @@ class MainWindow(QMainWindow):
         self.converter_bar.hide()
         show_form.addRow(self.converter_label)
         show_form.addRow(self.converter_bar)
+        self.font_label = QLabel()
+        self.font_label.setStyleSheet("color:gray;")
+        self.font_label.hide()
+        self.font_progress.connect(self._on_font_progress)
+        show_form.addRow(self.font_label)
         self._update_converter_label()
         show_box = QGroupBox("Show")
         show_box.setLayout(show_form)
@@ -505,6 +522,20 @@ class MainWindow(QMainWindow):
             roles[key] = f"{roles[key]}\n{role}" if key in roles else role
         self.overlays = screens.identify(roles)
 
+    def _adjust_keystone(self):
+        """A grid on the beamer, and its corners to drag on this screen. Kept per beamer."""
+        beamer = self._screen(self.beamer_combo)
+        same = screens.same_place(beamer, self._screen(self.console_combo))
+        dialog = keystone.KeystoneDialog(beamer, keystone.load(beamer.name()), self)
+        # With one screen (or in test mode) a full-screen grid would cover the corners to drag.
+        pattern = keystone.PatternWindow(beamer, windowed=same or self.windowed.isChecked(), parent=self)
+        dialog.moved.connect(pattern.set_corners)
+        if dialog.exec() == QDialog.Accepted:
+            keystone.save(beamer.name(), dialog.corners)
+        pattern.close()
+        pattern.deleteLater()
+        dialog.deleteLater()
+
     def _extend_displays(self):
         self.screen_hint.setText(screens.extend_displays())
         self.screen_hint.setVisible(True)
@@ -513,6 +544,8 @@ class MainWindow(QMainWindow):
         self._save_settings()
         if self.download is not None:
             self.download.cancel.set()
+        if self.font_stop is not None:
+            self.font_stop.set()
         self.worker.stop()
         super().closeEvent(event)
 
@@ -599,6 +632,72 @@ class MainWindow(QMainWindow):
             except OSError as exc:
                 QMessageBox.warning(self, "Showrunner", f"Couldn't copy {path.name} into the folder:\n{exc}")
         self.reload_folder()
+
+    def _add_link(self):
+        """A link becomes a shortcut file in the folder, in the running order like everything else."""
+        if not self.folder:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add a link")
+        name, address = QLineEdit(), QLineEdit()
+        name.setPlaceholderText("Who presents?")
+        address.setPlaceholderText("https://www.figma.com/proto/…")
+        address.setMinimumWidth(420)
+        pasted = QGuiApplication.clipboard().text().strip()
+        if pasted.startswith(("https://", "http://")) and "\n" not in pasted:
+            address.setText(pasted)
+        note = QLabel("Opens in the browser when it's their turn. Figma and Google Slides links open straight in "
+                      "presentation view. Share the link with 'anyone with the link'.")
+        note.setWordWrap(True)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok = buttons.button(QDialogButtonBox.Ok)
+
+        def check(*_):
+            url = QUrl(address.text().strip())
+            ok.setEnabled(bool(name.text().strip()) and url.scheme() in ("http", "https") and bool(url.host()))
+
+        name.textChanged.connect(check)
+        address.textChanged.connect(check)
+        check()
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form = QFormLayout(dialog)
+        form.addRow("Name", name)
+        form.addRow("Link", address)
+        form.addRow(note)
+        form.addRow(buttons)
+        accepted = dialog.exec() == QDialog.Accepted
+        dialog.deleteLater()
+        if not accepted:
+            return
+        try:
+            save_link(self.folder, name.text(), address.text().strip())
+        except OSError as exc:
+            QMessageBox.warning(self, "Showrunner", f"Couldn't save the link in the folder:\n{exc}")
+        self.reload_folder()
+
+    # --- fonts -----------------------------------------------------------------
+
+    def start_font_pack(self):
+        """The most used fonts, once, in the background: decks then look right without internet too."""
+        if self.font_stop is not None or not font_store.allowed():
+            return
+        self.font_stop = threading.Event()
+        threading.Thread(target=self._fetch_fonts, args=(self.font_stop,), name="font-pack", daemon=True).start()
+
+    def _fetch_fonts(self, stop: threading.Event):
+        while not stop.is_set():
+            if font_store.fetch_pack(lambda done, total: self.font_progress.emit(done, total), stop):
+                self.font_progress.emit(0, 0)
+                return
+            self.font_progress.emit(0, 0)
+            if stop.wait(600):  # No internet: again in ten minutes.
+                return
+            font_store.try_again()
+
+    def _on_font_progress(self, done: int, total: int):
+        self.font_label.setVisible(total > 0)
+        self.font_label.setText(f"Getting popular fonts (one time only): {done} of {total}")
 
     # --- slide converter -------------------------------------------------------
 
@@ -795,6 +894,7 @@ class MainWindow(QMainWindow):
         item = next((p for p in self.items if str(p.path) == key), None)
         if item is None:
             return
+        font_store.try_again()
         prepared = self.prepared.pop(key, None)
         if prepared and prepared.dir and Path(prepared.dir).parent.name in (CACHE_DIRNAME, self.cache_root.name):
             shutil.rmtree(prepared.dir, ignore_errors=True)

@@ -9,13 +9,15 @@ Keys work in both windows (arrow keys, clickers, Alt+S for mute).
 """
 from __future__ import annotations
 
+import math
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QSizeF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, QSizeF, Qt, QTimer, QUrl, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QGuiApplication, QImage, QMovie, QPainter, QPixmap, QScreen, QTransform,
 )
@@ -25,7 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QPushButton, QSlider, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from . import qt_gc, system
+from . import effects, keystone, qt_gc, system, timeline
 from .audio import AudioBus, free_from_python, media_call
 from .library import Presentation
 from .prepare import Prepared, is_animated, is_current, prepare
@@ -34,6 +36,8 @@ NEXT_KEYS = {Qt.Key_Right, Qt.Key_Down, Qt.Key_PageDown, Qt.Key_Space, Qt.Key_Re
 PREV_KEYS = {Qt.Key_Left, Qt.Key_Up, Qt.Key_PageUp, Qt.Key_Backspace, Qt.Key_P}
 ACCENT = "#f5b841"
 END_MARGIN_MS = 300
+CONSOLE_WIDTH = 960
+FRONT = 1_000_000.0  # depth on the stage: in front of any slide
 
 
 @dataclass
@@ -78,6 +82,8 @@ class SlideSource:
         self._doc = None
         self._image: QImage | None = None
         self._cache: OrderedDict[tuple, QPixmap] = OrderedDict()
+        self._layers: OrderedDict[tuple[int, int], list] = OrderedDict()  # (page, slide width) -> [QImage or None]
+        self._layers_lock = threading.Lock()
         if prepared.pdf:
             from .pdf import open_pdf
 
@@ -92,6 +98,51 @@ class SlideSource:
         if self._image is not None and not self._image.isNull() and self.prepared.kind == "image":
             return self._image.width() / max(1, self._image.height())
         return self.prepared.aspect
+
+    def page_aspect(self, page: int) -> float:
+        """Pages can differ in shape: Figma exports every frame at its own size."""
+        if self._doc is not None and 0 <= page < self._doc.page_count:
+            rect = self._doc[page].rect
+            if rect.width > 0 and rect.height > 0:
+                return rect.width / rect.height
+        return self.aspect
+
+    def slide(self, page: int):
+        return self.prepared.slides[page] if 0 <= page < len(self.prepared.slides) else None
+
+    def _layer_images(self, page: int, width: int) -> list:
+        """The slide's layers, for a slide this many pixels wide. Also called from a helper thread."""
+        with self._layers_lock:
+            if (page, width) in self._layers:
+                self._layers.move_to_end((page, width))
+                return self._layers[page, width]
+        images = []
+        for layer in self.prepared.slides[page].layers:
+            image = QImage(str(self.prepared.path(layer["file"], self.item.path))) if layer["file"] else QImage()
+            if image.isNull():
+                images.append(None)
+                continue
+            target = max(1, round(layer["rect"][2] * width))
+            if target < image.width():
+                image = image.scaled(target, max(1, round(image.height() * target / image.width())),
+                                     Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            images.append(image.convertToFormat(QImage.Format_ARGB32_Premultiplied))
+        with self._layers_lock:
+            self._layers[page, width] = images
+            while len(self._layers) > 5:
+                self._layers.popitem(last=False)
+        return images
+
+    def layer_pixmaps(self, page: int, width: int) -> list:
+        return [QPixmap.fromImage(image) if image is not None else None for image in self._layer_images(page, width)]
+
+    def load_ahead(self, page: int, widths: tuple[int, ...]):
+        """Reads the next slide's layers now, so that pressing Next doesn't wait for them."""
+        slide = self.slide(page)
+        if slide is None or not slide.layers:
+            return
+        threading.Thread(target=lambda: [self._layer_images(page, width) for width in widths],
+                         name="load-ahead", daemon=True).start()
 
     def pixmap(self, page: int, width: int, height: int, dpr: float = 1.0) -> QPixmap:
         key = (page, width, height, dpr)
@@ -186,8 +237,27 @@ class MessagePage(QWidget):
         self.hint.setText(hint)
 
 
+class StageLayer:
+    """One layer of a slide on the stage (see layers.py), or only a video's place in the stack (item = None)."""
+
+    def __init__(self, spec: dict, root, depth: float):
+        self.spec, self.depth, self.state = spec, depth, dict(timeline.REST)
+        self.outer = QGraphicsRectItem(root)  # Nothing shows outside the slide.
+        self.outer.setPen(Qt.NoPen)
+        self.outer.setFlag(QGraphicsItem.ItemClipsChildrenToShape)
+        self.outer.setZValue(depth)
+        self.window = QGraphicsRectItem(self.outer)  # What a wipe leaves visible
+        self.window.setPen(Qt.NoPen)
+        self.window.setFlag(QGraphicsItem.ItemClipsChildrenToShape)
+        self.item = QGraphicsPixmapItem(self.window)
+        self.item.setTransformationMode(Qt.SmoothTransformation)
+
+
 class StageView(QGraphicsView):
-    """A slide picture with live video items and animated GIFs placed where they sit on the slide."""
+    """A slide picture with live video items and animated GIFs placed where they sit on the slide.
+
+    A slide with builds, or with something lying over a video, is a stack of layers instead of one picture.
+    Everything hangs under one root item, whose transform is the keystone correction."""
 
     def __init__(self):
         super().__init__()
@@ -198,7 +268,16 @@ class StageView(QGraphicsView):
         self.setBackgroundBrush(QColor("black"))
         self.setRenderHint(QPainter.SmoothPixmapTransform)
         self.setFocusPolicy(Qt.NoFocus)
-        self.pix_item = self.scene().addPixmap(QPixmap())
+        self.root = QGraphicsRectItem()
+        self.root.setFlag(QGraphicsItem.ItemHasNoContents)
+        self.scene().addItem(self.root)
+        self.corners = keystone.STRAIGHT
+        self.layers: list[StageLayer] = []
+        self.layered = None         # the prepared Slide the layers belong to
+        self.layer_of: dict = {}    # id(video/GIF item) -> its StageLayer
+        self.changing: effects.TransitionItem | None = None
+        self.change: QVariantAnimation | None = None
+        self.pix_item = QGraphicsPixmapItem(self.root)
         self.pix_item.setTransformationMode(Qt.SmoothTransformation)
         self.aspect = 16 / 9
         self.videos: list[tuple[object, tuple[float, float, float, float]]] = []
@@ -208,8 +287,10 @@ class StageView(QGraphicsView):
         self.full_video = None      # a video playing full screen (PowerPoint's Play Full Screen)
         self.kept: list = []        # hidden pictures of videos whose sound plays across slides
         self.frames: dict = {}      # id(picture item) -> (slide clip, frame, Look)
-        self.backdrop = self.scene().addRect(QRectF(), Qt.NoPen, QColor("black"))
-        self.backdrop.setZValue(5)
+        self.backdrop = QGraphicsRectItem(self.root)
+        self.backdrop.setPen(Qt.NoPen)
+        self.backdrop.setBrush(QColor("black"))
+        self.backdrop.setZValue(FRONT - 1)
         self.backdrop.hide()
 
     def slide_rect(self) -> QRectF:
@@ -225,45 +306,150 @@ class StageView(QGraphicsView):
         self.pix_item.setPixmap(pixmap or QPixmap())
         self._layout()
 
-    def add_video(self, rect: tuple[float, float, float, float], look: Look | None = None):
+    def set_layers(self, slide, pixmaps: list):
+        """slide: the prepared Slide with its layers, None = this slide is one picture."""
+        if slide is None or slide is not self.layered:
+            for layer in self.layers:
+                self.scene().removeItem(layer.outer)
+            self.layers.clear()
+            self.layer_of.clear()
+            self.layered = slide
+            for n, spec in enumerate(slide.layers if slide is not None else ()):
+                self.layers.append(StageLayer(spec, self.root, 2 * n + 1))
+        for layer, pixmap in zip(self.layers, pixmaps):
+            layer.item.setPixmap(pixmap or QPixmap())
+        self._layout()
+
+    def set_states(self, states: list[dict]):
+        """Where the builds are now (effects.layer_states)."""
+        changed = [layer for layer, state in zip(self.layers, states) if layer.state != state]
+        for layer, state in zip(self.layers, states):
+            layer.state = state
+        if changed:
+            r = self.slide_rect()
+            for layer in changed:
+                self._place_layer(layer, r)
+            for item, rect in self.videos:
+                if self.layer_of.get(id(item)) in changed:
+                    self._place(item, rect, r, full_screen=item is self.full_video)
+            for item, _, rect in self.gifs:
+                if self.layer_of.get(id(item)) in changed and not item.pixmap().isNull():
+                    self._place(item, rect, r)
+
+    def _place_layer(self, layer: StageLayer, r: QRectF):
+        state, pixmap = layer.state, layer.item.pixmap()
+        shown = bool(state["show"]) and not pixmap.isNull()
+        layer.outer.setVisible(shown)
+        if not shown:
+            return
+        layer.outer.setRect(r)
+        rect = effects.layer_rect(layer.spec, r)
+        layer.window.setTransform(effects.layer_transform(layer.spec, state, r))
+        layer.window.setRect(effects.cut_rect(rect, state["cut"]))
+        layer.window.setOpacity(max(0.0, min(1.0, state["opacity"])))
+        layer.item.setTransform(QTransform(rect.width() / max(1, pixmap.width()), 0, 0,
+                                           rect.height() / max(1, pixmap.height()), rect.x(), rect.y()))
+
+    def set_keystone(self, corners):
+        self.corners = corners
+        self._layout()
+
+    def snapshot(self) -> QPixmap:
+        """What the stage shows now, without the keystone correction."""
+        ratio = self.devicePixelRatioF()
+        size = self.viewport().size()
+        picture = QPixmap(max(1, round(size.width() * ratio)), max(1, round(size.height() * ratio)))
+        picture.fill(Qt.black)
+        painter = QPainter(picture)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        correction = self.root.transform()
+        self.root.setTransform(QTransform())
+        self.scene().render(painter, QRectF(picture.rect()), QRectF(0, 0, size.width(), size.height()),
+                            Qt.IgnoreAspectRatio)
+        self.root.setTransform(correction)
+        painter.end()
+        return picture
+
+    def start_transition(self, old: QPixmap, old_rect: QRectF, how: dict):
+        """The new slide is on the stage already; it comes in from the old picture (and where that slide was)."""
+        self.finish_transition()
+        area, new = self.slide_rect(), self.snapshot()
+        if old_rect == area:  # The same shape: only the slides move, not the black bars beside them.
+            ratio = self.devicePixelRatioF()
+            part = QRectF(area.x() * ratio, area.y() * ratio, area.width() * ratio, area.height() * ratio).toRect()
+            old, new = old.copy(part), new.copy(part)
+        else:
+            area = QRectF(0, 0, self.viewport().width(), self.viewport().height())
+        self.changing = effects.TransitionItem(old, new, area, how)
+        self.changing.setZValue(FRONT * 2)
+        self.changing.setParentItem(self.root)
+        self.change = QVariantAnimation(self)
+        self.change.setStartValue(0.0)
+        self.change.setEndValue(1.0)
+        self.change.setDuration(int(how["dur"] * 1000))
+        self.change.valueChanged.connect(lambda value: self.changing and self.changing.set_progress(value))
+        self.change.finished.connect(self.finish_transition)
+        self.change.start()
+
+    def finish_transition(self):
+        change, self.change = self.change, None
+        if change is not None:
+            change.stop()
+            change.deleteLater()
+        item, self.changing = self.changing, None
+        if item is not None:
+            self.scene().removeItem(item)
+
+    def add_video(self, rect: tuple[float, float, float, float], look: Look | None = None,
+                  layer: StageLayer | None = None):
         """look: PowerPoint's crop/rotate/flip, and the picture stretched to its frame as PowerPoint does.
-        None: a video file of its own, shown whole in its own proportions."""
+        None: a video file of its own, shown whole in its own proportions.
+        layer: its place in the stack, on a slide with layers."""
         from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 
         item = free_from_python(QGraphicsVideoItem())
         item.setAspectRatioMode(Qt.IgnoreAspectRatio if look is not None else Qt.KeepAspectRatio)
-        self._frame(item, look)
+        self._frame(item, look, layer)
         self.videos.append((item, rect))
         self._layout()
         return item
 
-    def add_gif(self, path: Path, rect: tuple[float, float, float, float], look: Look | None = None):
+    def add_gif(self, path: Path, rect: tuple[float, float, float, float], look: Look | None = None,
+                layer: StageLayer | None = None):
         movie = QMovie(str(path), parent=self)
         movie.setCacheMode(QMovie.CacheAll)
         item = QGraphicsPixmapItem()
         item.setTransformationMode(Qt.SmoothTransformation)
-        self._frame(item, look or Look())
+        self._frame(item, look or Look(), layer)
         movie.frameChanged.connect(lambda _n, item=item, movie=movie: (item.setPixmap(movie.currentPixmap()),
                                                                        self._layout()))
         self.gifs.append((item, movie, rect))
         movie.start()  # QMovie loops the way the GIF says (usually forever), like PowerPoint.
         return movie
 
-    def _frame(self, item, look: Look | None):
+    def _frame(self, item, look: Look | None, layer: StageLayer | None = None):
         """item sits in a frame (its place on the slide: shows only the cropped part, rotated and flipped)
         inside a clip to the slide (PowerPoint shows nothing that hangs over the slide's edge)."""
-        outer = QGraphicsRectItem()
+        outer = QGraphicsRectItem(self.root)
         outer.setPen(Qt.NoPen)
         outer.setFlag(QGraphicsItem.ItemClipsChildrenToShape)
         frame = QGraphicsRectItem(outer)
         frame.setPen(Qt.NoPen)
         frame.setFlag(QGraphicsItem.ItemClipsChildrenToShape)
         item.setParentItem(frame)
-        self.scene().addItem(outer)
         self.frames[id(item)] = (outer, frame, look)
+        if layer is not None:
+            self.layer_of[id(item)] = layer
+        outer.setZValue(self._depth(item))
+
+    def _depth(self, item) -> float:
+        """Just above its own still picture, below everything that lies over it on the slide."""
+        layer = self.layer_of.get(id(item))
+        return layer.depth + 1 if layer is not None else 0.5
 
     def _remove(self, item):
         outer, _frame, _look = self.frames.pop(id(item), (None, None, None))
+        self.layer_of.pop(id(item), None)
         # The picture leaves its frame first: deleting the frame must not delete a video item the player
         # still points at (it is deleted on its own, with deleteLater, once the player is done).
         item.setParentItem(None)
@@ -275,24 +461,28 @@ class StageView(QGraphicsView):
     def visible_rect(self, item) -> QRectF:
         """Where the picture shows on the beamer (cropped, inside the slide)."""
         outer, frame, _look = self.frames[id(item)]
-        return frame.sceneBoundingRect().intersected(outer.sceneBoundingRect())
+        return frame.mapRectToItem(self.root, frame.rect()).intersected(outer.mapRectToItem(self.root, outer.rect()))
 
     def set_full_screen(self, item):
         """item = None: back to the slide."""
         if self.full_video is not None and id(self.full_video) in self.frames:
-            self.frames[id(self.full_video)][0].setZValue(0)
+            self.frames[id(self.full_video)][0].setZValue(self._depth(self.full_video))
         self.full_video = item
         if item is not None:
-            self.frames[id(item)][0].setZValue(10)
+            self.frames[id(item)][0].setZValue(FRONT)
         self.backdrop.setVisible(item is not None)
         self._layout()
 
     def mousePressEvent(self, event):
         # 'When Clicked On' videos start by clicking them; any other click means Next/Back.
         if event.button() == Qt.LeftButton and self.on_video_click:
+            place = self.root.mapFromScene(self.mapToScene(event.position().toPoint()))
             for item in [self.full_video] if self.full_video is not None else [i for i, _ in reversed(self.videos)]:
+                layer = self.layer_of.get(id(item))
+                if layer is not None and not layer.state["show"]:
+                    continue  # Its build hasn't brought it in yet.
                 # A hidden video still has its poster frame in the slide picture, at the same place.
-                if self.visible_rect(item).contains(self.mapToScene(event.position().toPoint())):
+                if self.visible_rect(item).contains(place):
                     if self.on_video_click(item):
                         event.accept()
                         return
@@ -340,7 +530,10 @@ class StageView(QGraphicsView):
 
     def _layout(self):
         self.scene().setSceneRect(0, 0, self.viewport().width(), self.viewport().height())
+        self.root.setTransform(keystone.transform(self.corners, self.viewport().width(), self.viewport().height()))
         r = self.slide_rect()
+        for layer in self.layers:
+            self._place_layer(layer, r)
         pixmap = self.pix_item.pixmap()
         if not pixmap.isNull():
             self.pix_item.setPos(r.topLeft())
@@ -357,6 +550,16 @@ class StageView(QGraphicsView):
         x, y, w, h = rect
         box = QRectF(slide.x() + x * slide.width(), slide.y() + y * slide.height(), w * slide.width(), h * slide.height())
         crop, rotation, flip = (look.crop, look.rotation, look.flip) if look else (None, 0.0, (False, False))
+        layer = self.layer_of.get(id(item))
+        if layer is not None:  # A video can have a build too: it moves along with its still picture.
+            state = layer.state
+            outer.setVisible(bool(state["show"]))
+            outer.setOpacity(max(0.0, min(1.0, state["opacity"])))
+            if not full_screen:
+                centre = effects.layer_transform(layer.spec, state, slide).map(box.center())
+                bw, bh = box.width() * state["sx"], box.height() * state["sy"]
+                box = QRectF(centre.x() - bw / 2, centre.y() - bh / 2, bw, bh)
+                rotation += state["rot"]
         if full_screen:
             # Play Full Screen: the whole slide, in the proportions the frame had on the slide.
             aspect = box.width() / box.height() if look and box.height() > 0 else slide.width() / max(slide.height(), 1)
@@ -402,6 +605,31 @@ class Toast(QLabel):
         self.timer.start()
 
 
+class WarpedMessage(QWidget):
+    """The 'Up next' screen as the corrected (keystone) picture: a photo of it, drawn through the four corners."""
+
+    def __init__(self, message: MessagePage):
+        super().__init__()
+        self.message, self.corners, self.picture = message, keystone.STRAIGHT, QPixmap()
+
+    def refresh(self):
+        if self.message.size() != self.size():
+            self.message.resize(self.size())
+        self.picture = self.message.grab()
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.refresh()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("black"))
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setTransform(keystone.transform(self.corners, self.width(), self.height()), True)
+        painter.drawPixmap(0, 0, self.picture)
+
+
 class AudienceWindow(QWidget):
     def __init__(self, controller: "ShowController"):
         super().__init__(None, Qt.Window if controller.settings.windowed else Qt.Window | Qt.FramelessWindowHint)
@@ -412,7 +640,8 @@ class AudienceWindow(QWidget):
         self.message = MessagePage()
         self.stage = StageView()
         self.black = QWidget()
-        for page in (self.message, self.stage, self.black):
+        self.warped = WarpedMessage(self.message)
+        for page in (self.message, self.stage, self.black, self.warped):
             self.stack.addWidget(page)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -420,6 +649,21 @@ class AudienceWindow(QWidget):
         self.toast = Toast(self)
         if not controller.settings.windowed:
             self.setCursor(Qt.BlankCursor)
+
+    def show_message(self):
+        """The 'Up next' screen (again, after its text changed)."""
+        if self.warped.corners == keystone.STRAIGHT:
+            self.stack.setCurrentWidget(self.message)
+        else:
+            self.stack.setCurrentWidget(self.warped)
+            self.warped.refresh()
+
+    def set_keystone(self, corners):
+        corners = tuple(map(tuple, corners))
+        self.stage.set_keystone(corners)
+        self.warped.corners = corners
+        if self.stack.currentWidget() in (self.message, self.warped):
+            self.show_message()
 
     def mousePressEvent(self, event):
         self.controller.handle_key(Qt.Key_Left if event.button() == Qt.RightButton else Qt.Key_Right)
@@ -568,12 +812,15 @@ class ConsoleWindow(QWidget):
         end_b.clicked.connect(controller.end_talk)
         exit_b = _button("Exit show")
         exit_b.clicked.connect(controller.stop)
+        keystone_b = _button("Keystone…", "Straighten the beamer picture by moving its corners")
+        keystone_b.clicked.connect(controller.adjust_keystone)
         controls = QGridLayout()
         controls.addWidget(prev_b, 0, 0)
         controls.addWidget(next_b, 0, 1)
         controls.addWidget(self.black_b, 1, 0)
         controls.addWidget(end_b, 1, 1)
-        controls.addWidget(exit_b, 2, 0, 1, 2)
+        controls.addWidget(keystone_b, 2, 0)
+        controls.addWidget(exit_b, 2, 1)
 
         right = QVBoxLayout()
         right.addWidget(self.next_caption)
@@ -707,6 +954,19 @@ class ClipPlayer(QObject):
         else:
             self.play()
 
+    def command(self, name: str):
+        """From a build: "play", "pause", "stop" or "toggle"."""
+        if self._closed:
+            return
+        if name == "play":
+            self.play()
+        elif name == "toggle":
+            self.toggle()
+        else:
+            media_call(self.player, "pause")
+            if name == "stop":
+                media_call(self.player, "setPosition", self.start_ms)
+
     def restart(self):
         media_call(self.player, "setPosition", self.start_ms)
         self._ended = False
@@ -807,6 +1067,14 @@ class ShowController(QObject):
         # Transitions > Advance Slide After (and recorded narrations): the slide moves on by itself.
         self.advance_timer = QTimer(self, singleShot=True)
         self.advance_timer.timeout.connect(self._advance_by_itself)
+        # Builds: how many of the slide's steps have started, and when: [start time, it is over]
+        self.steps_done = 0
+        self.step_clock: list[list] = []
+        self.clip_players: dict[int, ClipPlayer] = {}  # place in slide.clips -> its player
+        self.build_timer = QTimer(self, interval=16)
+        self.build_timer.timeout.connect(self._animate)
+        self.come_in_timer = QTimer(self, singleShot=True)  # Builds that start by themselves wait for the transition.
+        self.come_in_timer.timeout.connect(self._run_auto_steps)
         self.talk_started = 0.0
         self.awake: system.KeepAwake | None = None
 
@@ -852,6 +1120,8 @@ class ShowController(QObject):
     def _place(self, window: QWidget, screen: QScreen | None, fullscreen: bool, attempt: int = 0):
         if screen not in QGuiApplication.screens():
             screen = QGuiApplication.primaryScreen()
+        if window is self.audience:
+            window.set_keystone(keystone.load(screen.name()))  # Set for that beamer; any other one is straight.
         if window.isFullScreen() or window.isMaximized():
             window.showNormal()  # Leave the old screen first, or the OS keeps it there.
         window.setScreen(screen)
@@ -874,6 +1144,17 @@ class ShowController(QObject):
         window.placed = (screen, fullscreen)
         if attempt < 3:  # Moving between screens with different scaling can need a second go.
             QTimer.singleShot(400, lambda: self._check_place(window, attempt + 1))
+
+    def adjust_keystone(self):
+        """During the show: the live picture itself follows the corners."""
+        screen = self.audience.placed[0]
+        dialog = keystone.KeystoneDialog(screen, self.audience.stage.corners, self.console)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.moved.connect(lambda corners, _active: self.audience.set_keystone(corners))
+        dialog.accepted.connect(lambda: keystone.save(screen.name(), dialog.corners))
+        dialog.rejected.connect(lambda: self.audience.set_keystone(dialog.before))
+        dialog.setModal(True)
+        dialog.open()
 
     def _check_place(self, window: QWidget, attempt: int):
         if self.mode is Mode.IDLE or window not in (self.audience, self.console):
@@ -976,7 +1257,7 @@ class ShowController(QObject):
                     f"{self.index + 1} of {len(self.items)}",
                     "→ to start" if not self.error else "→ try again  ·  S skip",
                     f"Couldn't play this: {self.error}" if self.error else "")
-        self.audience.stack.setCurrentWidget(self.audience.message)
+        self.audience.show_message()
         if not self.settings.windowed:
             system.set_kiosk(True)
         self._update_console()
@@ -992,6 +1273,7 @@ class ShowController(QObject):
                 self.waiting_for = key
                 self.request_prepare(item)
                 self.audience.message.set("One moment", item.name, "Preparing…", "S skip")
+                self.audience.show_message()
                 self.wait_timer.start()
                 self._update_console()
                 return
@@ -1026,7 +1308,7 @@ class ShowController(QObject):
         if prepared.kind == "web":
             self.audience.message.set("In the browser", item.name, prepared.url or "",
                                       "When finished, come back and press →")
-            self.audience.stack.setCurrentWidget(self.audience.message)
+            self.audience.show_message()
             system.set_kiosk(False)
             QDesktopServices.openUrl(QUrl(prepared.url))
             self._update_console()
@@ -1042,7 +1324,7 @@ class ShowController(QObject):
             self._update_console()
         else:
             self.audience.stack.setCurrentWidget(self.audience.stage)
-            self._enter_slide(0)
+            self._enter_slide(0, come_in=True)
 
     def end_talk(self):
         if self.mode is not Mode.TALK:
@@ -1063,6 +1345,8 @@ class ShowController(QObject):
 
     def _close_talk(self):
         self._stop_clips()
+        self.audience.stage.finish_transition()
+        self.audience.stage.set_layers(None, [])
         self.audience.stage.set_slide(None, 16 / 9)
         if self.source is not None:
             self.source.close()
@@ -1072,7 +1356,17 @@ class ShowController(QObject):
 
     # --- slides --------------------------------------------------------------
 
-    def _enter_slide(self, page: int):
+    def _enter_slide(self, page: int, come_in: bool = False, steps_done: int = 0):
+        """come_in: with the slide's transition. steps_done: so many of its builds have been shown already."""
+        stage = self.audience.stage
+        stage.finish_transition()
+        self.build_timer.stop()
+        self.come_in_timer.stop()
+        slide = self.source.slide(page)
+        how = slide.transition if slide is not None and come_in else None
+        if self.audience.stack.currentWidget() is not stage or not stage.isVisible():
+            how = None
+        before, before_rect = (stage.snapshot(), stage.slide_rect()) if how else (None, None)
         # Play Across Slides: clips that already play and still cover this slide keep going.
         keep = [p for p in self.players if p.started and p.page < page <= p.last_page]
         self._stop_clips(keep)
@@ -1081,25 +1375,34 @@ class ShowController(QObject):
         if prepared.kind == "image" and is_animated(prepared.path(prepared.image, self.source.item.path)):
             self.audience.stage.set_slide(None, self.source.aspect)  # The GIF itself, not its first frame.
             self.audience.stage.add_gif(prepared.path(prepared.image, self.source.item.path), (0, 0, 1, 1))
+        self.steps_done = steps_done
+        self.step_clock = [[-math.inf, True] for _ in range(steps_done)]
+        self.clip_players = {}
         self._refresh_audience_slide()
-        slide = prepared.slides[page] if page < len(prepared.slides) else None
         clips = slide.clips if slide else []
-        for clip in clips:
+        steps = slide.steps if slide else []
+        in_steps = {clip for step in steps for clip, command, _at in step["media"] if command == "play"}
+        wait = how["dur"] if how else 0.0
+        for n, clip in enumerate(clips):
+            layer = next((l for l in stage.layers if l.spec["clip"] == n), None)
             if clip.kind == "gif":
-                self.audience.stage.add_gif(prepared.path(clip.file, self.source.item.path),
-                                            tuple(clip.rect or (0, 0, 1, 1)), Look.of(clip))
+                stage.add_gif(prepared.path(clip.file, self.source.item.path),
+                              tuple(clip.rect or (0, 0, 1, 1)), Look.of(clip), layer)
                 continue
-            video_item = (self.audience.stage.add_video(tuple(clip.rect or (0, 0, 1, 1)), Look.of(clip))
+            video_item = (stage.add_video(tuple(clip.rect or (0, 0, 1, 1)), Look.of(clip), layer)
                           if clip.kind == "video" else None)
             player = ClipPlayer(prepared.path(clip.file, self.source.item.path), self.bus, video_item, self,
                                 volume=clip.volume, clip=clip, page=page)
             player.player.playbackStateChanged.connect(lambda _s, p=player: self._clip_state(p))
             self.players.append(player)
+            self.clip_players[n] = player
             self._clip_state(player)
             start = clip.starts
+            if n in in_steps and steps_done < len(steps):
+                continue  # Its turn comes between the builds.
             if start == "auto":
-                if clip.delay > 0:
-                    QTimer.singleShot(int(clip.delay * 1000), player, player.play)
+                if clip.delay + wait > 0:
+                    QTimer.singleShot(int((clip.delay + wait) * 1000), player, player.play)
                 else:
                     player.play()
             else:
@@ -1109,8 +1412,61 @@ class ShowController(QObject):
         self.pending_clicks.sort(key=lambda p: (p.clip.starts != "next", p.clip.order))
         self.advance_timer.stop()
         if slide is not None and slide.advance_after is not None:
-            self.advance_timer.start(int(max(0.0, slide.advance_after) * 1000))
+            self.advance_timer.start(int((max(0.0, slide.advance_after) + wait) * 1000))
+        if how:
+            stage.start_transition(before, before_rect, how)
+            self.come_in_timer.start(int(wait * 1000))
+        elif not steps_done:
+            self._run_auto_steps()
         self._update_console()
+        ratio = stage.devicePixelRatioF()
+        self.source.load_ahead(page + 1, (round(stage.slide_rect().width() * ratio), CONSOLE_WIDTH))
+
+    # --- builds ----------------------------------------------------------------
+
+    def _steps(self) -> list[dict]:
+        slide = self.source.slide(self.page) if self.source is not None else None
+        return slide.steps if slide is not None else []
+
+    def _run_auto_steps(self):
+        """Builds that start by themselves, before the first click."""
+        if self.mode is not Mode.TALK:
+            return
+        steps, ran = self._steps(), False
+        while self.steps_done < len(steps) and steps[self.steps_done]["auto"]:
+            self._run_step()
+            ran = True
+        if ran:
+            self._update_console()
+
+    def _run_step(self):
+        """The next build (and the clips that belong to it). One that is still moving jumps to its end."""
+        step = self._steps()[self.steps_done]
+        if not step["auto"]:
+            for clock in self.step_clock:
+                clock[1] = True
+        self.steps_done += 1
+        self.step_clock.append([time.monotonic(), False])
+        for clip, command, at in step["media"]:
+            player = self.clip_players.get(clip)
+            if player is not None:
+                QTimer.singleShot(int(at * 1000), player, lambda p=player, c=command: p.command(c))
+        self._animate()
+        self.build_timer.start()
+
+    def _animate(self):
+        slide = self.source.slide(self.page) if self.source is not None else None
+        if self.mode is not Mode.TALK or slide is None or not slide.layers:
+            self.build_timer.stop()
+            return
+        now, moving = time.monotonic(), False
+        for step, clock in zip(slide.steps, self.step_clock):
+            clock[1] = clock[1] or now - clock[0] >= step["len"]
+            moving = moving or not clock[1] or (not math.isinf(clock[0]) and any(
+                track["rep"] == timeline.FOREVER for _, tracks in step["tracks"] for track in tracks))
+        self.audience.stage.set_states(effects.layer_states(slide, [(now - at, over) for at, over in self.step_clock]))
+        if not moving:
+            self.build_timer.stop()
 
     def _clip_state(self, player: ClipPlayer):
         """Hide While Not Playing / Play Full Screen follow the clip's playing state."""
@@ -1139,8 +1495,12 @@ class ShowController(QObject):
     def _advance_by_itself(self):
         if self.mode is not Mode.TALK or self.source is None or self.source.prepared.kind != "slides":
             return
-        if self.page < self.source.prepared.page_count - 1:
-            self._enter_slide(self.page + 1)
+        if self.steps_done < len(self._steps()):  # Builds first, one after the other, as PowerPoint does.
+            self._run_step()
+            self.advance_timer.start(int(self._steps()[self.steps_done - 1]["len"] * 1000) + 300)
+            self._update_console()
+        elif self.page < self.source.prepared.page_count - 1:
+            self._enter_slide(self.page + 1, come_in=True)
         # The last slide stays up: ending the talk is the presenter's call.
 
     def _refresh_audience_slide(self):
@@ -1149,9 +1509,17 @@ class ShowController(QObject):
         stage = self.audience.stage
         if self.source.prepared.kind == "image" and stage.gifs:
             return  # An animated GIF file: the movie is the whole picture.
-        rect = stage.slide_rect()
-        pixmap = self.source.pixmap(self.page, int(rect.width()), int(rect.height()), stage.devicePixelRatioF())
-        stage.set_slide(pixmap, self.source.aspect)
+        aspect = self.source.page_aspect(self.page)
+        stage.aspect = aspect  # Pages can differ in shape: measure this one.
+        rect, ratio = stage.slide_rect(), stage.devicePixelRatioF()
+        slide = self.source.slide(self.page)
+        if slide is not None and slide.layers:
+            stage.set_slide(None, aspect)
+            stage.set_layers(slide, self.source.layer_pixmaps(self.page, round(rect.width() * ratio)))
+            self._animate()
+            return
+        stage.set_layers(None, [])
+        stage.set_slide(self.source.pixmap(self.page, int(rect.width()), int(rect.height()), ratio), aspect)
 
     def _stop_clips(self, keep=()):
         self.advance_timer.stop()
@@ -1182,11 +1550,20 @@ class ShowController(QObject):
             kind = self.source.prepared.kind
             if kind in ("video", "web", "image"):
                 self.end_talk()
+                return
+            self.audience.stage.finish_transition()
+            if self.come_in_timer.isActive():  # Clicked before the slide had fully come in.
+                self.come_in_timer.stop()
+                self._run_auto_steps()
+            if self.steps_done < len(self._steps()):
+                self._run_step()
+                self.advance_timer.stop()
+                self._update_console()
             elif self.pending_clicks:
                 self.pending_clicks.pop(0).play()  # Click-to-play media, like PowerPoint.
                 self.advance_timer.stop()  # A click took over from the automatic timing.
             elif self.page < self.source.prepared.page_count - 1:
-                self._enter_slide(self.page + 1)
+                self._enter_slide(self.page + 1, come_in=True)
             else:
                 self.end_talk()
 
@@ -1199,8 +1576,11 @@ class ShowController(QObject):
         elif self.mode is Mode.TALK:
             if self.source.prepared.kind == "video" and self.players:
                 self.players[0].restart()
+            elif any(not step["auto"] for step in self._steps()[:self.steps_done]):
+                self._enter_slide(self.page, steps_done=self.steps_done - 1)  # Undo the last build.
             elif self.page > 0:
-                self._enter_slide(self.page - 1)
+                before = self.source.slide(self.page - 1)  # As it was when we left it: all builds shown.
+                self._enter_slide(self.page - 1, steps_done=len(before.steps) if before is not None else 0)
 
     def toggle_black(self):
         if self.mode is not Mode.TALK:
@@ -1268,6 +1648,7 @@ class ShowController(QObject):
 
     def _countdown_text(self):
         self.audience.message.hint.setText(f"Starting in {self.countdown}…")
+        self.audience.show_message()
 
     def _tick(self):
         if not self.console:
@@ -1336,8 +1717,12 @@ class ShowController(QObject):
         c.now_label.setText(item.name)
         if prepared.kind in ("slides", "image"):
             c.position_label.setText(f"Talk {self.index + 1} of {len(self.items)}  ·  slide {self.page + 1} / {count}")
-            c.current.set_pixmap(self.source.pixmap(self.page, 960, 540))
-            if self.page + 1 < count:
+            steps = self._steps()
+            c.current.set_pixmap(self._console_slide(self.steps_done))
+            if self.steps_done < len(steps):
+                c.next_caption.setText(f"Next: build {self.steps_done + 1} of {len(steps)} on this slide")
+                c.next_box.set_pixmap(self._console_slide(self.steps_done + 1))
+            elif self.page + 1 < count:
                 c.next_caption.setText("Next slide")
                 c.next_box.set_pixmap(self.source.pixmap(self.page + 1, 480, 270))
             else:
@@ -1357,6 +1742,15 @@ class ShowController(QObject):
             c.next_box.set_pixmap(None, "→ ends this talk")
             c.notes.setPlainText("Space = pause / play, ← = restart" if prepared.kind == "video" else "")
             c.set_clips([])
+
+    def _console_slide(self, steps_done: int) -> QPixmap:
+        """This slide for the console, after so many builds."""
+        slide = self.source.slide(self.page)
+        if slide is None or not slide.steps:
+            return self.source.pixmap(self.page, CONSOLE_WIDTH, 540)
+        states = effects.layer_states(slide, [(math.inf, True)] * steps_done)
+        return effects.compose(slide, self.source.layer_pixmaps(self.page, CONSOLE_WIDTH), states, CONSOLE_WIDTH,
+                               max(1, round(CONSOLE_WIDTH / self.source.page_aspect(self.page))))
 
     def _preview(self, item: Presentation | None, prepared: Prepared | None, page: int) -> QPixmap | None:
         if item is None or prepared is None or prepared.error or not prepared.thumb:

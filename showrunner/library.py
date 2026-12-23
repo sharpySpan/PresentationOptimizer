@@ -8,6 +8,7 @@ import configparser
 import json
 import plistlib
 import re
+import urllib.parse
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -23,6 +24,7 @@ class Kind(str, Enum):
     IMAGE = "image"
     VIDEO = "video"
     WEB = "web"
+    FIGMA = "figma"
 
 
 EXTENSIONS: dict[str, Kind] = {
@@ -56,6 +58,8 @@ EXTENSIONS: dict[str, Kind] = {
     ".webloc": Kind.WEB,
     ".url": Kind.WEB,
     ".gslides": Kind.WEB,
+    ".fig": Kind.FIGMA,    # Figma design, saved as a local copy
+    ".deck": Kind.FIGMA,   # Figma Slides, saved as a local copy
 }
 
 LABELS: dict[Kind, str] = {
@@ -66,6 +70,14 @@ LABELS: dict[Kind, str] = {
     Kind.IMAGE: "Image",
     Kind.VIDEO: "Video",
     Kind.WEB: "Web link",
+    Kind.FIGMA: "Figma",
+}
+
+FIGMA_ADVICE = {
+    ".fig": "Only Figma can open this file. In Figma: main menu > File > Export frames to PDF, and put that PDF in "
+            "this folder. For a prototype: use Add link with its share link.",
+    ".deck": "Only Figma can open this file. In Figma Slides: main menu > File > Export slides to > PDF or PPTX, and "
+             "put that file in this folder.",
 }
 
 
@@ -116,7 +128,8 @@ def scan_folder(folder: Path) -> list[Path]:
 
     Old-style Keynote documents are package directories, so '.key' directories count too.
     A PDF with the same name as a deck ('Sam.pptx' + 'Sam.pdf') belongs to that deck, so it
-    isn't listed separately.
+    isn't listed separately. A Figma file with an export next to it ('Sam.fig' + 'Sam.pdf') is left out:
+    only the export can be played.
     """
     found = []
     for entry in folder.iterdir():
@@ -127,6 +140,8 @@ def scan_folder(folder: Path) -> list[Path]:
             found.append(entry)
     deck_stems = {p.stem.casefold() for p in found if kind_for(p) in DECK_KINDS}
     found = [p for p in found if not (kind_for(p) is Kind.PDF and p.stem.casefold() in deck_stems)]
+    exported = {p.stem.casefold() for p in found if kind_for(p) is not Kind.FIGMA}
+    found = [p for p in found if not (kind_for(p) is Kind.FIGMA and p.stem.casefold() in exported)]
     return sorted(found, key=lambda p: natural_key(p.name))
 
 
@@ -214,4 +229,34 @@ def resolve_web_url(path: Path) -> str | None:
     if not url:
         return None
     # Google Slides: jump straight into presenter mode.
-    return re.sub(r"(docs\.google\.com/presentation/d/[^/?#]+).*$", r"\1/present", url)
+    return presenting_url(url)
+
+
+def presenting_url(url: str) -> str:
+    """A link to an editor becomes a link to the presentation itself, without the editor around it."""
+    figma = re.match(r"https?://(?:www\.)?figma\.com/(file|design|proto|slides|deck)/([A-Za-z0-9]+)(/[^?#]*)?(?:\?([^#]*))?",
+                     url)
+    if figma is None:
+        return re.sub(r"(docs\.google\.com/presentation/d/[^/?#]+).*$", r"\1/present", url)
+    kind, key, title, query = figma.groups()
+    kept = [(k, v) for k, v in urllib.parse.parse_qsl(query or "", keep_blank_values=True)
+            if k not in ("hide-ui", "hotspot-hints", "show-proto-sidebar", "t", "m", "mode")]
+    if kind in ("slides", "deck"):
+        kind = "deck"
+    else:
+        kind = "proto"
+        kept += [("hotspot-hints", "0")]  # No blue flashes when the presenter clicks beside a button
+        if not any(k == "scaling" for k, _ in kept):
+            kept += [("scaling", "contain")]
+    kept += [("hide-ui", "1")]
+    return f"https://www.figma.com/{kind}/{key}{title or ''}?{urllib.parse.urlencode(kept)}"
+
+
+def save_link(folder: Path, name: str, url: str) -> Path:
+    """A web shortcut that Windows, macOS and Showrunner all open."""
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", name).strip(" .") or "Link"
+    path, n = folder / f"{safe}.url", 2
+    while path.exists():
+        path, n = folder / f"{safe} {n}.url", n + 1
+    path.write_text(f"[InternetShortcut]\nURL={url}\n", encoding="utf-8")
+    return path

@@ -16,6 +16,15 @@ Back-to-back presentations without the set-up time: one folder, put the files in
 
 **Nothing to set up.** Install, open, and put the presentations in *Documents → Showrunner Presentations* (or drag them onto the list). If the computer has no PowerPoint or Keynote, Showrunner downloads the free LibreOffice converter by itself the first time it starts (~350 MB, one time only, no admin rights needed).
 
+## New in 1.4.0
+- **Animations play.** Builds from PowerPoint, and from Keynote on a Mac: appear, fade, fly in, wipe, zoom, spin, motion paths, bullet by bullet, and exits. → plays the next one, ← undoes it, and the console shows what comes next. Slide transitions play too; the special ones (Morph, Magic Move) become a fade.
+- **A playing video no longer covers what lies on top of it.** Titles, pictures and stickers over a video stay over it.
+- **Keystone.** Beamer at an angle? Drag the four corners until the picture is straight, before or during the show. Remembered per beamer.
+- **Fonts.** Missing fonts are downloaded from Google Fonts by themselves, plus about 65 popular ones in the background for days without internet. Fonts that aren't free get the closest free look-alike.
+- **Figma.** *Add link…* opens Figma and Google Slides links straight in presentation view, .fig and .deck files say what to export, and PDFs with pages of different sizes fit the screen.
+- One damaged picture in a deck no longer switches off the font and text corrections for the whole deck.
+- Decks are prepared again once after updating.
+
 ## New in 1.3.7
 - Videos filmed upright on a phone now play upright. On Windows they played sideways and stretched as soon as they started, because the phone only marks such a video as "turn 90°" and that mark was ignored. These videos are now turned during preparation. Decks are prepared again once after updating.
 

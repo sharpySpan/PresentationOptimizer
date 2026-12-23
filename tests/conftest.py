@@ -10,6 +10,7 @@ import pytest
 HANG_SECONDS = 200
 TRACE_PATH = os.environ.get("SHOWRUNNER_HANG_TRACE", "hang-trace.txt")
 _trace = None
+os.environ["SHOWRUNNER_NO_FONT_DOWNLOAD"] = "1"  # Tests that want the internet say so themselves.
 
 
 def pytest_configure(config):

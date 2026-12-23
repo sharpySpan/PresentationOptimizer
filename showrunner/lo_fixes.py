@@ -7,6 +7,8 @@
 2. A little room in text boxes. Canva sizes a text box to exactly its text, with PowerPoint's letter
    spacing. LibreOffice's is a hair wider, and a title that no longer fits breaks in the middle of a word
    ("Projectio / ns"). Text boxes get 2% more width, around the same anchor (centred text stays centred).
+3. Fonts that can't be downloaded (Menlo, Gotham, ...) become the free font that comes closest, not Arial.
+4. A video's preview is drawn as the picture it is. LibreOffice paints a dark box behind a see-through one.
 
 Only the copy LibreOffice converts is changed; notes and media are still read from the original.
 """
@@ -16,6 +18,8 @@ import re
 import struct
 import zipfile
 from pathlib import Path
+
+from .pptx_info import read_part
 
 WIDEN = 0.02
 _EOT_MAGIC = b"\x4c\x50"
@@ -122,21 +126,33 @@ def _widen_text_boxes(xml: str) -> str:
 _SLIDE_XML = re.compile(r"ppt/(slides|slideLayouts|slideMasters)/[^/]+\.xml$")
 
 
-def prepare(src: Path, dest: Path) -> Path:
+_NV_PR = re.compile(r"<p:nvPr\b[^>]*[^/>]>.*?</p:nvPr>|<p:nvPr>.*?</p:nvPr>", re.S)
+_MEDIA_TAG = re.compile(r"<a:(?:videoFile|audioFile|quickTimeFile)\b[^>]*/>"
+                        r"|<p:ext\b[^>]*>\s*<p14:media\b(?:[^>]*/>|.*?</p14:media>)\s*</p:ext>", re.S)
+
+
+def _plain_previews(xml: str) -> str:
+    def fix(match: re.Match) -> str:
+        return re.sub(r"<p:extLst>\s*</p:extLst>", "", _MEDIA_TAG.sub("", match.group(0)))
+
+    return _NV_PR.sub(fix, xml)
+
+
+def prepare(src: Path, dest: Path, stand_ins: dict[str, tuple[str, bool, bool]] | None = None) -> Path:
     """A copy of src with the fixes above, for LibreOffice. Returns src itself if it can't be read as a .pptx."""
     try:
         with zipfile.ZipFile(src) as zin:
-            renames = font_renames(zin)
+            renames = {**(stand_ins or {}), **font_renames(zin)}
             with zipfile.ZipFile(dest, "w") as zout:
                 for info in zin.infolist():
-                    data = zin.read(info.filename)
+                    data = read_part(zin, info.filename)
                     name = info.filename
                     if name.endswith(".xml") and name.startswith("ppt/"):
                         xml = data.decode("utf-8")
                         if renames:
                             xml = _rename_fonts(xml, renames)
                         if _SLIDE_XML.match(name):
-                            xml = _widen_text_boxes(xml)
+                            xml = _plain_previews(_widen_text_boxes(xml))
                         data = xml.encode("utf-8")
                         compress = zipfile.ZIP_DEFLATED
                     else:

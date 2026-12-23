@@ -20,11 +20,25 @@ files, put them in order, press Start. Runs on **macOS, Windows and Linux**.
 | `.pdf` | As is |
 | `.png .jpg .gif …` | One slide (GIFs animate) |
 | `.mp4 .mov .m4v .mkv .avi .webm` | Full-screen video, sound levelled, iPhone (HEVC) video converted so every computer plays it |
-| `.webloc .url .gslides` (Google Slides…) | Opens in the browser; sound is *not* controlled there |
+| `.webloc .url .gslides`, or *Add link…* (Figma, Google Slides, Canva…) | Opens in the browser, Figma and Google Slides straight in presentation view; sound is *not* controlled there |
+| `.fig .deck` (Figma) | Only Figma can open these: Showrunner lists them and says how to export a PDF or PPTX |
 
-**Trade-off:** slides are shown as pictures, so PowerPoint/Keynote animations and transitions
-don't play (each slide shows its final state). Audio, video and animated GIFs on a slide do play:
-media automatically if the deck says so, otherwise on the next click, just like PowerPoint.
+**Animations.** Builds play in their own order, on click or by themselves: appear, fade, fly in, wipe, zoom,
+grow, spin, motion paths, bullet by bullet, and the way out again. ← undoes the last build. An effect
+without an equivalent fades. Slide transitions: fade, push, wipe, cover, uncover and through black;
+all others, *Morph* and *Magic Move* included, become a fade. Audio, video and animated GIFs play when the
+deck says so, otherwise on the next click, and whatever lies over a video stays over it. If a slide can't
+be split into layers faithfully, it is shown as one picture, in its final state, with a warning.
+Decks shown from a paired PDF, and .key files outside a Mac, have no builds to play.
+
+**Fonts.** A font that is neither in the file nor on the computer is fetched from Google Fonts before converting
+(only the font's name is sent), and about 65 popular ones are fetched once in the background, so a day without
+internet works too. For fonts that aren't free (Menlo, Gotham, Avenir…) a free look-alike is used, with a warning.
+Set the environment variable `SHOWRUNNER_NO_FONT_DOWNLOAD=1` to switch this off.
+
+**Figma.** A PDF export looks exactly right (pages may have different sizes). A PPTX export from Figma Slides
+leaves the fonts out and turns gradients into flat colours. For a working prototype use *Add link…*: that needs
+internet, and the link shared with *anyone with the link*.
 
 **Slide decks are converted** by PowerPoint (Windows) or Keynote (Mac) when installed. If neither
 is there, Showrunner downloads [LibreOffice](https://www.libreoffice.org) by itself on first
@@ -46,11 +60,13 @@ own PowerPoint/Keynote), Showrunner shows the PDF and still takes notes and soun
 
 Everything else is automatic:
 - **Screens:** the beamer goes on the external screen and the console on the laptop's own screen.
-  Not sure which is which? *Identify screens* puts a big number on each one; *Swap* flips them.
+  Not sure which is which? *Identify* puts a big number on each one; *Swap* flips them.
   If the beamer just copies the laptop (duplicate/mirror), Showrunner says so: click
   *Use the beamer as a second screen* (Windows switches to Extend; on a Mac it opens Displays).
   Cable pulled or plugged back in, resolution or arrangement changed, switched to Extend mid-show:
   the slides go back to the beamer and the console stays on the laptop, by themselves.
+- **Beamer at an angle:** *Keystone…* (also in the console, during the show) lets you drag the four corners until
+  the picture is straight. Fine-tune with 1–4 and the arrow keys. Remembered per beamer.
 - **Sound:** follows the computer's current output.
 - **New files:** students' files added later appear at the bottom.
 - **Replaced files:** they get prepared again.
@@ -62,8 +78,8 @@ views as normal windows, handy for trying it on one laptop.
 
 | Key | Does |
 |---|---|
-| → ↓ Space PageDown Enter | Next slide / play the clip on this slide / start the next talk |
-| ← ↑ PageUp | Previous slide (or previous presenter on the *Up next* screen) |
+| → ↓ Space PageDown Enter | Next build / next slide / play the clip on this slide / start the next talk |
+| ← ↑ PageUp | Undo the last build, previous slide (or previous presenter on the *Up next* screen) |
 | **Alt+S** (or M) | Mute / unmute |
 | Alt+↑ / Alt+↓ (or + / −) | Volume ±10% |
 | B or . | Black screen |

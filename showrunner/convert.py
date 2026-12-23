@@ -148,9 +148,10 @@ def _keynote(src: Path, pdf: Path, pptx: Path | None):
 
 def _libreoffice(src: Path, pdf: Path, pptx: Path | None):
     if src.suffix.lower() in PPTX_LIKE:
-        from . import lo_fixes
+        from . import fonts, lo_fixes
 
-        src = lo_fixes.prepare(src, pdf.parent / f"lo-input{src.suffix.lower()}")  # embedded fonts, text room
+        # Embedded fonts, room for text, look-alikes for fonts nobody can download
+        src = lo_fixes.prepare(src, pdf.parent / f"lo-input{src.suffix.lower()}", fonts.stand_ins(src))
     for fmt, target in (("pdf", pdf), ("pptx", pptx)):
         if target is None:
             continue

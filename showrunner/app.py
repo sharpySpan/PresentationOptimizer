@@ -55,12 +55,16 @@ def main() -> int:
     _install_crash_handler()
     from PySide6.QtWidgets import QApplication
 
+    from . import font_store
     from .main_window import MainWindow
 
     app = QApplication(sys.argv)
     app.setApplicationName("Showrunner")
     app.setOrganizationName("Showrunner")
     app.setApplicationVersion(__version__)
+    font_store.switch_on()  # Fonts downloaded before
+    app.aboutToQuit.connect(font_store.switch_off)
     window = MainWindow()
     window.show()
+    window.start_font_pack()
     return app.exec()

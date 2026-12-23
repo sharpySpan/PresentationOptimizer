@@ -102,3 +102,12 @@ def test_a_file_that_is_not_a_pptx_is_used_as_it_is(tmp_path):
     src.write_bytes(b"not a zip")
     assert lo_fixes.prepare(src, tmp_path / "lo.pptx") == src
     assert not (tmp_path / "lo.pptx").exists()
+
+
+def test_a_video_preview_becomes_a_plain_picture():
+    media = ('<a:videoFile r:link="rId1"/><p:extLst><p:ext uri="{DAA4B4D4}"><p14:media xmlns:p14="x" r:embed="rId2">'
+             '<p14:trim st="5"/></p14:media></p:ext></p:extLst>')
+    around = '<p:nvPr/><p:nvPr userDrawn="1"><p:ph type="title"/></p:nvPr><p:nvPr>{}</p:nvPr><p:blipFill/>'
+    assert lo_fixes._plain_previews(around.format(media)) == around.format("")
+    kept = '<p:extLst><p:ext uri="other"><p14:modId/></p:ext></p:extLst>'
+    assert lo_fixes._plain_previews(around.format(kept)) == around.format(kept)

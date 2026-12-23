@@ -5,6 +5,7 @@ For each file we produce, in a cache folder:
   - notes + media list  from the .pptx
   - clipN.m4a / .mkv    every audio/video clip, loudness-normalized to the same level
   - gifN.gif            animated GIFs (frozen in any PDF), played on top of the slide
+  - slideN-M.png        slides with builds, or with something lying over a video: their layers (see layers.py)
   - thumb.png           preview for the set-up screen
 
 The cache lives in '<folder>/.showrunner/' when the folder is writable, so a folder prepared
@@ -24,10 +25,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from . import convert, loudness, pptx_info, system
-from .library import DECK_KINDS, Kind, Presentation, fresh_paired_pdf, paired_pdf, resolve_web_url
+from . import convert, fonts, layers, loudness, pptx_info, system, timeline
+from .library import DECK_KINDS, FIGMA_ADVICE, Kind, Presentation, fresh_paired_pdf, paired_pdf, resolve_web_url
 
-CACHE_VERSION = 8
+CACHE_VERSION = 9
 CACHE_DIRNAME = ".showrunner"
 SOURCE = "@source"  # Placeholder for "the original file", so caches survive moving the folder.
 
@@ -63,6 +64,11 @@ class Slide:
     notes: str = ""
     clips: list[Clip] = field(default_factory=list)
     advance_after: float | None = None          # seconds: the slide moves on by itself (Transitions > After)
+    transition: dict | None = None              # how it comes in (timeline.transition)
+    # Back to front: {"file" (None: nothing to draw), "rect", "box" (the shape itself), "clip" (index), "hidden"}
+    layers: list[dict] = field(default_factory=list)
+    # Builds, one per click: {"auto", "tracks": [[layer, [track]]], "media": [[clip, command, at]], "len" (seconds)}
+    steps: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -138,8 +144,7 @@ def load_cached(item: Presentation, fallback_root: Path) -> Prepared | None:
         return None
     if data.pop("version", None) != CACHE_VERSION:
         return None
-    slides = [Slide(s["notes"], [Clip(**c) for c in s["clips"]], s.get("advance_after"))
-              for s in data.pop("slides", [])]
+    slides = [Slide(**{**s, "clips": [Clip(**c) for c in s["clips"]]}) for s in data.pop("slides", [])]
     prepared = Prepared(**data, slides=slides)
     prepared.dir = str(folder)
     return prepared
@@ -158,10 +163,18 @@ def prepare(item: Presentation, fallback_root: Path, progress=lambda text: None)
             # The student also exported a PDF: it looks exactly like their own app, no converter needed.
             _use_paired_pdf(item, result, folder, fresh_paired_pdf(item.path), progress)
         elif item.kind in DECK_KINDS:
+            is_pptx = item.kind is Kind.POWERPOINT and zipfile.is_zipfile(item.path)
+            if is_pptx:
+                fonts.fetch_missing(item.path, progress)
             progress("Converting slides…")
             with tempfile.TemporaryDirectory(prefix="showrunner-") as tmp:
                 try:
                     pdf, pptx = convert.convert(item.path, Path(tmp))
+                    if not is_pptx and pptx is not None and fonts.fetch_missing(pptx, progress):
+                        progress("Converting slides…")  # Only now we know its fonts: once more, with them.
+                        again = Path(tmp) / "again"
+                        again.mkdir()
+                        pdf, pptx = convert.convert(item.path, again)
                 except convert.ConvertError:
                     stale = paired_pdf(item.path)
                     if stale is None:
@@ -195,6 +208,11 @@ def prepare(item: Presentation, fallback_root: Path, progress=lambda text: None)
             if not result.url:
                 raise RuntimeError("Shortcut contains no link")
             result.warnings.append("Opens in the browser: sound is not controlled by Showrunner.")
+            if "figma.com/" in result.url:
+                result.warnings.append("Figma needs internet, and shows this only if the link is shared with "
+                                       "'anyone with the link' (or you're signed in). Try it on this computer beforehand.")
+        elif item.kind is Kind.FIGMA:
+            raise RuntimeError(FIGMA_ADVICE[item.path.suffix.lower()])
     except Exception as exc:
         result.error = str(exc) or exc.__class__.__name__
         return result  # Not cached, so it's retried next time.
@@ -219,8 +237,6 @@ def _use_converted(item: Presentation, result: Prepared, folder: Path, pdf: Path
         deck_src = folder / "deck-source.pptx" if pptx != item.path else item.path
         if pptx != item.path:
             shutil.copyfile(pptx, deck_src)
-        from . import fonts
-
         font_warning = fonts.warning(deck_src)
         if font_warning:
             result.warnings.append(font_warning)
@@ -258,12 +274,14 @@ def _prepare_pdf(item: Presentation, result: Prepared, pdf_path: Path, deck_path
         result.warnings.append(f"Slide count differs ({len(deck.slides)} in deck, {pages} in PDF): notes may be off.")
 
     clip_no = 0
+    clip_of: dict[tuple[int, int], int] = {}  # (slide, which media on it) -> its place in slide.clips
     with zipfile.ZipFile(deck_path) as zf:
         for index, info in enumerate(deck.slides[:pages]):
             slide = result.slides[index]
             slide.notes = info.notes
-            slide.advance_after = getattr(info, "advance_after", None)
-            for media in info.media:
+            slide.advance_after = info.advance_after
+            slide.transition = info.transition
+            for which, media in enumerate(info.media):
                 clip_no += 1
                 try:
                     clip = _prepare_media(zf, media, item, result, folder, clip_no, progress)
@@ -271,7 +289,87 @@ def _prepare_pdf(item: Presentation, result: Prepared, pdf_path: Path, deck_path
                     result.warnings.append(f"Slide {index + 1}: a {media.kind} on this slide can't be played ({exc}).")
                     continue
                 if clip is not None:
+                    clip_of[index, which] = len(slide.clips)
                     slide.clips.append(clip)
+    if len(deck.slides) == pages:
+        _prepare_layers(deck, deck_path, pdf_path, result, folder, clip_of, progress)
+
+
+def _prepare_layers(deck, deck_path: Path, flat_pdf: Path, result: Prepared, folder: Path, clip_of: dict, progress):
+    """Slides with builds, or with something lying over a video, get their layers. Whatever goes wrong here,
+    those slides still show as one picture, with everything on it."""
+    plans = {n: (info.part, info.number, info.layers) for n, info in enumerate(deck.slides) if info.layers}
+    # Only its place behind a video that turned out missing, or GIFs that don't move: one picture is fine.
+    plans = {n: plan for n, plan in plans.items() if any(spec.target for spec in plan[2]) or any(
+        (n, which) in clip_of for spec in plan[2] for which in spec.media)}
+    if not plans:
+        return
+    progress("Preparing animations and layers…")
+    made, reason = {}, ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="showrunner-") as tmp:
+            work = Path(tmp) / "out"
+            work.mkdir()
+            pages = layers.write_deck(deck_path, plans, Path(tmp) / "layers.pptx")
+            pdf, _ = convert.convert(Path(tmp) / "layers.pptx", work)
+            made = layers.render(pdf, pages, plans, flat_pdf, folder)
+    except Exception as exc:  # noqa: BLE001 - a nicety, never worth losing the talk over
+        reason = f" ({exc})"
+    for index, drawn in made.items():
+        _use_layers(result.slides[index], deck.slides[index], drawn, {
+            which: clip for (slide, which), clip in clip_of.items() if slide == index}, folder)
+    still = [n for n in plans if n not in made]
+    builds = [str(n + 1) for n in still if any(spec.target for spec in plans[n][2])]
+    covered = [str(n + 1) for n in still if str(n + 1) not in builds]
+    if builds:
+        result.warnings.append(f"Slide {', '.join(builds)}: the animations can't be played{reason}. "
+                               "Everything is shown at once.")
+    if covered:
+        result.warnings.append(f"Slide {', '.join(covered)}: something lies over a video{reason}. "
+                               "The playing video will cover it.")
+
+
+def _use_layers(slide: Slide, info, drawn: list[dict], clip_of: dict[int, int], folder: Path):
+    for layer in drawn:
+        clip = next((clip_of[which] for which in layer["media"] if which in clip_of), None)
+        file = layer["file"]
+        if clip is not None and file:
+            media = slide.clips[clip]
+            if media.kind == "gif" or (media.hide_when_stopped and not media.fullscreen):
+                (folder / file).unlink(missing_ok=True)  # The moving GIF itself, or Hide While Not Playing
+                file = None
+        slide.layers.append({"file": file, "rect": layer["rect"], "box": layer["box"] or layer["rect"],
+                             "clip": clip, "hidden": False})
+    by_id = {media.spid: clip_of[which] for which, media in enumerate(info.media) if which in clip_of}
+    for step in info.steps:
+        tracks: dict[int, list] = {}
+        for b in step.behaviours:
+            for n, layer in enumerate(drawn):
+                if layer["target"] == b.spid and _moves(b, layer, info.steps):
+                    tracks.setdefault(n, []).extend(timeline.resolve(b, slide.layers[n]["box"]))
+        tracks = {n: sorted(t, key=lambda track: track["at"]) for n, t in tracks.items() if t}
+        media = [[by_id[spid], command, at] for spid, command, at in step.media if spid in by_id]
+        if tracks or media:
+            slide.steps.append({"auto": step.auto, "tracks": [[n, t] for n, t in tracks.items()], "media": media,
+                                "len": max([timeline.length(t) for ts in tracks.values() for t in ts], default=0.0)})
+    if not any(step["tracks"] for step in slide.steps):
+        slide.steps = []  # Only videos to start: those have their own order.
+    for n, layer in enumerate(slide.layers):  # What a build brings in isn't there yet.
+        first = next((track for step in slide.steps for m, ts in step["tracks"] if m == n
+                      for track in ts if track["p"] == "show"), None)
+        layer["hidden"] = first is not None and bool(first["k"][-1][1])
+
+
+def _moves(b, layer: dict, steps) -> bool:
+    """Is this layer the part of the shape that the effect is about?"""
+    if b.background:
+        return layer["part"] == "body"
+    if b.para is None:
+        return True
+    if layer["range"] == "all":  # Paragraphs that couldn't be told apart follow the first one.
+        first = next(o.para for step in steps for o in step.behaviours if o.spid == b.spid and o.para)
+        return b.para == first
+    return layer["range"] == b.para
 
 
 def _prepare_media(zf, media, item: Presentation, result: Prepared, folder: Path, n: int, progress) -> Clip | None:

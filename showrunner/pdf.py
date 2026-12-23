@@ -4,6 +4,8 @@ try:
 except ImportError:  # pragma: no cover - older PyMuPDF
     import fitz
 
+fitz.TOOLS.mupdf_display_errors(False)  # e.g. a video annotation it can't draw: not worth a line on the console
+
 
 def open_pdf(path):
     return fitz.open(str(path))

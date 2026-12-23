@@ -7,8 +7,11 @@ from __future__ import annotations
 import posixpath
 import urllib.parse
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from xml.etree import ElementTree
+
+from . import layers, timeline
 
 NS = {
     "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
@@ -48,6 +51,7 @@ class MediaRef:
     crop: tuple[float, float, float, float] | None = None  # Crop: fraction cut off left, top, right, bottom
     rotation: float = 0.0     # degrees clockwise
     flip: tuple[bool, bool] = (False, False)  # Flip Horizontal, Flip Vertical
+    spid: str = ""            # its shape id on the slide
 
 
 @dataclass
@@ -55,6 +59,11 @@ class SlideInfo:
     notes: str = ""
     media: list[MediaRef] = field(default_factory=list)
     advance_after: float | None = None  # Transitions > Advance Slide "After" (also recorded narration timings)
+    part: str = ""                      # its place in the zip
+    number: int = 0                     # as printed by a slide number (hidden slides count too)
+    steps: list = field(default_factory=list)  # builds: [timeline.Step]
+    transition: dict | None = None      # how this slide comes in (timeline.transition)
+    layers: list | None = None          # [layers.Spec] when one picture won't do
 
 
 @dataclass
@@ -69,6 +78,16 @@ STRICT = {
     b"http://purl.oclc.org/ooxml/drawingml/main": NS["a"].encode(),
     b"http://purl.oclc.org/ooxml/officeDocument/relationships": NS["r"].encode(),
 }
+
+
+def read_part(zf: zipfile.ZipFile, name: str) -> bytes:
+    """One damaged picture in the file must not cost the whole deck: that one comes out empty."""
+    try:
+        return zf.read(name)
+    except (zipfile.BadZipFile, zlib.error, EOFError):
+        if name.endswith((".xml", ".rels")):
+            raise
+        return b""
 
 
 def _xml(zf: zipfile.ZipFile, part: str):
@@ -238,7 +257,8 @@ def read_deck(path) -> DeckInfo:
         use_timings = show_pr is None or show_pr.get("useTimings") not in ("0", "false")
 
         slides = []
-        for sld_id in pres.iterfind("p:sldIdLst/p:sldId", NS):
+        first = int(pres.get("firstSlideNum", 1) or 1)
+        for number, sld_id in enumerate(pres.iterfind("p:sldIdLst/p:sldId", NS), first):
             part, _ = pres_rels.get(sld_id.get(R_ID), (None, False))
             if not part or part not in zf.namelist():
                 continue
@@ -246,7 +266,7 @@ def read_deck(path) -> DeckInfo:
             if slide.get("show") == "0":
                 continue  # Hidden slide: not exported to PDF either.
             rels = _rels(zf, part)
-            info = SlideInfo()
+            info = SlideInfo(part=part, number=number)
             for target, external in rels.values():
                 if target.endswith(".xml") and "/notesSlides/" in target and target in zf.namelist():
                     info.notes = _notes_text(zf, target)
@@ -254,6 +274,7 @@ def read_deck(path) -> DeckInfo:
             if use_timings:
                 info.advance_after = _advance_after(slide)
             tree = slide.find("p:cSld/p:spTree", NS)
+            found = []
             for pic, place in _pictures(tree, IDENTITY) if tree is not None else ():
                 media = _media_for_pic(pic, rels, cx, cy, place)
                 if media is None:
@@ -267,12 +288,38 @@ def read_deck(path) -> DeckInfo:
                     media.autoplay = media.start == "auto"
                     if media.fullscreen:
                         media.hide_when_stopped = True  # Shown full screen while it plays
+                media.spid = _shape_id(pic) or ""
                 info.media.append(media)
+                found.append((pic, media))
+            try:
+                info.steps = timeline.read(slide)
+                info.transition = timeline.transition(slide)
+                if tree is not None:
+                    info.layers = layers.plan(tree, found, info.steps, cx, cy)
+            except (ValueError, KeyError, IndexError, AttributeError):  # An odd animation: the slide just stands still.
+                info.steps, info.layers = [], None
             slides.append(info)
         return DeckInfo(slides, cx / cy if cy else 16 / 9)
 
 
 IDENTITY = (0.0, 0.0, 1.0, 1.0)  # slide x = ox + x * sx (EMU), same for y
+
+
+def group_place(group, place):
+    """The transform for the shapes inside a group."""
+    xfrm = group.find("p:grpSpPr/a:xfrm", NS)
+    if xfrm is None:
+        return place
+    off, ext = xfrm.find("a:off", NS), xfrm.find("a:ext", NS)
+    ch_off, ch_ext = xfrm.find("a:chOff", NS), xfrm.find("a:chExt", NS)
+    if None in (off, ext, ch_off, ch_ext):
+        return place
+    gsx = int(ext.get("cx", 0)) / max(1, int(ch_ext.get("cx", 1)))
+    gsy = int(ext.get("cy", 0)) / max(1, int(ch_ext.get("cy", 1)))
+    gox = int(off.get("x", 0)) - int(ch_off.get("x", 0)) * gsx
+    goy = int(off.get("y", 0)) - int(ch_off.get("y", 0)) * gsy
+    ox, oy, sx, sy = place
+    return ox + gox * sx, oy + goy * sy, sx * gsx, sy * gsy
 
 
 def _pictures(tree, place):
@@ -281,19 +328,7 @@ def _pictures(tree, place):
         if child.tag == f"{{{NS['p']}}}pic":
             yield child, place
         elif child.tag == f"{{{NS['p']}}}grpSp":
-            xfrm = child.find("p:grpSpPr/a:xfrm", NS)
-            inner = place
-            if xfrm is not None:
-                off, ext = xfrm.find("a:off", NS), xfrm.find("a:ext", NS)
-                ch_off, ch_ext = xfrm.find("a:chOff", NS), xfrm.find("a:chExt", NS)
-                if None not in (off, ext, ch_off, ch_ext):
-                    gsx = int(ext.get("cx", 0)) / max(1, int(ch_ext.get("cx", 1)))
-                    gsy = int(ext.get("cy", 0)) / max(1, int(ch_ext.get("cy", 1)))
-                    gox = int(off.get("x", 0)) - int(ch_off.get("x", 0)) * gsx
-                    goy = int(off.get("y", 0)) - int(ch_off.get("y", 0)) * gsy
-                    ox, oy, sx, sy = place
-                    inner = (ox + gox * sx, oy + goy * sy, sx * gsx, sy * gsy)
-            yield from _pictures(child, inner)
+            yield from _pictures(child, group_place(child, place))
         elif child.tag.endswith("}AlternateContent"):
             choice = next(iter(child), None)  # mc:Choice: what current PowerPoint shows
             if choice is not None:

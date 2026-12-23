@@ -14,7 +14,7 @@ import zipfile
 from functools import lru_cache
 from pathlib import Path
 
-from . import system
+from . import font_store, system
 
 # LibreOffice draws these with a font of exactly the same widths (its built-in replacement table).
 SAME_WIDTH = {
@@ -76,6 +76,8 @@ def font_dirs() -> list[Path]:
     else:
         data_home = Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share"))
         dirs = [Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), data_home / "fonts", home / ".fonts"]
+    if system.IS_WINDOWS:
+        dirs.append(font_store.folder())  # On macOS and Linux it lies inside the user's font folder.
     soffice = system.soffice_path()
     if soffice:
         program = Path(soffice).resolve().parent
@@ -97,6 +99,28 @@ def _installed(dirs: tuple[Path, ...]) -> frozenset[str]:
 def installed() -> frozenset[str]:
     with _lock:  # Decks are prepared side by side: read the font folders once.
         return _installed(tuple(font_dirs()))
+
+
+def forget():
+    """Fonts were added: read the folders again."""
+    with _lock:
+        _installed.cache_clear()
+
+
+def fetch_missing(deck: Path, progress=lambda text: None) -> list[str]:
+    """Downloads the deck's missing fonts (font_store.py), before it is converted. Returns what was added."""
+    lacking = missing(deck)
+    return font_store.ensure(lacking, progress) if lacking else []
+
+
+def stand_ins(deck: Path) -> dict[str, tuple[str, bool, bool]]:
+    """Fonts that can't be had -> the closest one that can (family, bold, italic)."""
+    result = {}
+    for face in missing(deck):
+        close = font_store.lookalike(face)
+        if close and (close[0].lower() in installed() or font_store.ensure([close[0]])):
+            result[face] = close
+    return result
 
 
 def deck_fonts(zf: zipfile.ZipFile) -> tuple[set[str], set[str]]:
@@ -151,7 +175,8 @@ def warning(deck: Path) -> str | None:
     lacking = missing(deck)
     if not lacking:
         return None
-    names = ", ".join(lacking[:6]) + (f" and {len(lacking) - 6} more" if len(lacking) > 6 else "")
+    named = [f"{face} (looks like {close[0]})" if (close := font_store.lookalike(face)) else face for face in lacking]
+    names = ", ".join(named[:6]) + (f" and {len(lacking) - 6} more" if len(lacking) > 6 else "")
     which = "Font" if len(lacking) == 1 else "Fonts"
     return (f"{which} not on this computer or in the file: {names}. A stand-in font is used, so text may look "
             "different or wrap onto another line. Ask for the file with fonts embedded, or install the font.")
